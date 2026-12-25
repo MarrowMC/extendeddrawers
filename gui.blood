@@ -478,7 +478,7 @@ priv fn opt_meta(opt: u8, d: ConfigDraft) -> (str, str, str) {
             ("Caching mode".clone(), "Controls how drawer networks cache their storage list.\n${extra}", "".clone())
         }
         12u8 => ("Prevent overflow".clone(), "Block upgrade or limiter changes when stored items exceed the new capacity. When off, excess items are ejected.".clone(), "".clone()),
-        13u8 => ("Allow recursion".clone(), "Allow placing filled drawers and shulker boxes inside drawers.".clone(), "Warning: Deeply nested storage can cause oversized chunk or player data.".clone()),
+        13u8 => ("Allow recursion".clone(), "Allow placing drawers inside shulker boxes, bundles, and other drawers.".clone(), "Warning: Deeply nested storage can cause oversized chunk or player data.".clone()),
         14u8 => ("Drop drawer contents".clone(), "Drop stored items when a drawer is broken instead of keeping them inside the dropped drawer item.".clone(), "Warning: Breaking full drawers can spawn many item entities.".clone()),
         15u8 => ("Drop in creative".clone(), "Drop non-empty drawers as items when broken in creative mode.".clone(), "".clone()),
         16u8 => ("Item render distance".clone(), "Render distance of drawer item icons in blocks (16 to 256).".clone(), "".clone()),

@@ -103,6 +103,8 @@ pub struct EdLiveState {
     pub has_local_server: bool
     /// Pending `ConfigScreen` save queued from client UI to flush via `Save`.
     pub pending_cfg_save: Option<EdConfig>
+    /// True when Creative mining and container-nesting runtime overrides must be pushed to the host.
+    pub runtime_overrides_dirty: bool
 }
 
 /// Allocates a fresh boxed `EdLiveState`.
@@ -133,6 +135,7 @@ pub fn EdLiveState.new_boxed() -> std.Box<EdLiveState> {
         suppressing_place: .None,
         has_local_server: false,
         pending_cfg_save: .None,
+        runtime_overrides_dirty: true,
     }
     std.Box.new<EdLiveState>(move st)
 }
@@ -167,12 +170,100 @@ priv fn hk_is_shulker(ids: IdCatalog, item_hash: u64) -> bool needs { marrow.Dat
     marrow.Data.tag_has(ids.tag_mc_shulker_boxes, rk) || marrow.Data.tag_has(ids.tag_c_shulker_boxes, rk)
 }
 
+/// Computes the `BlockMiningOverride.flags` byte for the active Creative breaking config.
+@budget(max_heap_allocs: 0)
+pub fn creative_mining_flags(front: CreativeBreakingBehaviour, side: CreativeBreakingBehaviour) -> u8 {
+    let ff: u8 = match front {
+        .Break => 0u8,
+        .Mine => marrow.MINING_FLAG_CREATIVE_MINE_FRONT,
+        .NoBreak => marrow.MINING_FLAG_CREATIVE_NO_BREAK_FRONT,
+    }
+    let sf: u8 = match side {
+        .Break => 0u8,
+        .Mine => marrow.MINING_FLAG_CREATIVE_MINE_SIDE,
+        .NoBreak => marrow.MINING_FLAG_CREATIVE_NO_BREAK_SIDE,
+    }
+    if ff == 0u8 && sf == 0u8 {
+        marrow.MINING_FLAG_CLEAR
+    } else {
+        marrow.MINING_FLAG_KEEP_HARDNESS | ff | sf
+    }
+}
+
+priv fn hk_sync_runtime_overrides(mut st: EdLiveState) needs { marrow.WorldWrite } {
+    let mflags: u8 = creative_mining_flags(st.cfg.front_breaking, st.cfg.side_breaking)
+    let nest_mask: u8 = if st.cfg.allow_recursion {
+        marrow.ITEM_RT_ALLOW_CONTAINER_NEST
+    } else {
+        marrow.ITEM_RT_DENY_CONTAINER_NEST
+    }
+    let all_ok: bool = true
+    let i: u32 = 0u32
+    while i < ED_BLOCK_COUNT {
+        let bk: BlockKind = block_kind_at(i)
+        if block_is_drawer_item(bk) {
+            let bh: u64 = st.ids.block_hash(bk)
+            let ov: marrow.BlockMiningOverride = marrow.BlockMiningOverride {
+                kind: marrow.MINING_KIND_BLOCK,
+                flags: mflags,
+                min_tool_tier: 0u8,
+                min_perm_level: 0u8,
+                value: 0.0f32,
+                block_hash: bh,
+                dim: 0i32,
+                x: 0i32,
+                y: 0i32,
+                z: 0i32,
+            }
+            if !marrow.WorldWrite.set_block_mining(ov) { all_ok = false }
+            if !marrow.WorldWrite.item_set_runtime_props(bh, nest_mask, 0i32, true) { all_ok = false }
+        }
+        i += 1u32
+    }
+    if all_ok {
+        st.runtime_overrides_dirty = false
+    }
+}
+
+priv fn hk_clear_runtime_overrides(ids: IdCatalog) needs { marrow.WorldWrite } {
+    let i: u32 = 0u32
+    while i < ED_BLOCK_COUNT {
+        let bk: BlockKind = block_kind_at(i)
+        if block_is_drawer_item(bk) {
+            let bh: u64 = ids.block_hash(bk)
+            let ov: marrow.BlockMiningOverride = marrow.BlockMiningOverride {
+                kind: marrow.MINING_KIND_BLOCK,
+                flags: marrow.MINING_FLAG_CLEAR,
+                min_tool_tier: 0u8,
+                min_perm_level: 0u8,
+                value: 0.0f32,
+                block_hash: bh,
+                dim: 0i32,
+                x: 0i32,
+                y: 0i32,
+                z: 0i32,
+            }
+            let _ = marrow.WorldWrite.set_block_mining(ov)
+            let _ = marrow.WorldWrite.item_set_runtime_props(bh, marrow.ITEM_RT_RESET_CONTAINER_NEST, 0i32, true)
+        }
+        i += 1u32
+    }
+}
+
 priv fn hk_can_store(mut st: EdLiveState, key: ItemKey) -> bool needs { marrow.WorldRead, marrow.Data } {
     if key.is_blank() { return false }
     if key.meta_id != 0u32 { st.meta.hydrate_from_host(key.meta_id) }
     let sh: bool = hk_is_shulker(st.ids, key.item_hash)
+    let det_no_nest: bool = if sh || st.cfg.allow_recursion {
+        false
+    } else {
+        match marrow.WorldRead.item_details_for(key.item_hash, key.meta_id) {
+            .Some(det) => (det.flags & marrow.ITEM_FLAG_NO_CONTAINER_NEST) != 0u32,
+            .None => false,
+        }
+    }
     let dc: bool = st.meta.has_drawer_contents(key.meta_id)
-    can_store_in_drawer(key, sh, dc, st.ids, st.cfg)
+    can_store_in_drawer(key, sh || det_no_nest, dc, st.ids, st.cfg)
 }
 
 priv fn hk_handle_to_stack(st: EdLiveState, sh: marrow.StackHandle, pid: u32, slot: u16) -> EdStack needs { marrow.WorldRead } {
@@ -773,6 +864,7 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Data } {
     sl[0u64].ui = EdUiState.closed(sl[0u64].cfg)
     hk_refresh_vcat(mut sl[0u64])
     sl[0u64].data_reload_pending = true
+    sl[0u64].runtime_overrides_dirty = true
     sl[0u64].initialized = true
 }
 
@@ -786,6 +878,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldWrite, marrow.
         nc.save_to_store()
     }
     sl[0u64].ui.reset()
+    hk_clear_runtime_overrides(sl[0u64].ids)
     portbus_unregister_all(mut sl[0u64].ports)
     sl[0u64].render.destroy()
 }
@@ -800,6 +893,7 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Data } {
     sl[0u64].world.set_caching_mode(sl[0u64].cfg.caching_mode)
     sl[0u64].render.invalidate_icons()
     sl[0u64].comparators_dirty = true
+    sl[0u64].runtime_overrides_dirty = true
     if (ev.flags & marrow.EV_FLAG_DATAPACK_RELOAD) != 0u32 {
         hk_reload_compression_overrides(mut sl[0u64])
     }
@@ -859,6 +953,11 @@ priv fn hk_on_server_tick(mut st: EdLiveState) needs { marrow.Core, marrow.World
         st.world.set_caching_mode(st.cfg.caching_mode)
         st.render.invalidate_icons()
         st.comparators_dirty = true
+        st.runtime_overrides_dirty = true
+    }
+
+    if st.runtime_overrides_dirty {
+        hk_sync_runtime_overrides(mut st)
     }
 
     if now == 1u64 || now - st.last_vcat_poll >= 100u64 {
@@ -917,6 +1016,7 @@ priv fn hk_on_client_tick(mut st: EdLiveState) needs { marrow.Core, marrow.Input
         st.world.set_caching_mode(st.cfg.caching_mode)
         st.render.invalidate_icons()
         st.comparators_dirty = true
+        st.runtime_overrides_dirty = true
     }
 
     if st.ui.pending_limiter && st.ui.kind == .None {
@@ -1219,6 +1319,9 @@ priv fn hk_on_block_attack(mut st: EdLiveState) needs { marrow.Core, marrow.Worl
     if pid != 0u32 && !marrow.WorldRead.player_may_interact(pid, pos.dim, pos.x, pos.y, pos.z) {
         return
     }
+    if st.runtime_overrides_dirty {
+        hk_sync_runtime_overrides(mut st)
+    }
     let sneaking: bool = (ev.flags & HK_FLAG_SNEAKING) != 0u32
     let creative: bool = (ev.flags & HK_FLAG_CREATIVE) != 0u32
     let now: u64 = st.server_tick
@@ -1229,7 +1332,9 @@ priv fn hk_on_block_attack(mut st: EdLiveState) needs { marrow.Core, marrow.Worl
         if creative {
             let beh: CreativeBreakingBehaviour = if is_front { st.cfg.front_breaking } else { st.cfg.side_breaking }
             if beh == .Break { return }
-            marrow.Core.cancel_event()
+            if beh == .NoBreak || st.runtime_overrides_dirty {
+                marrow.Core.cancel_event()
+            }
         }
         if !is_front { return }
         let .Some((u, v)) = hk_event_uv(d.facing, d.attach_face, ev.face) else { return }
@@ -1280,7 +1385,9 @@ priv fn hk_on_block_attack(mut st: EdLiveState) needs { marrow.Core, marrow.Worl
         if creative {
             let beh: CreativeBreakingBehaviour = if is_front { st.cfg.front_breaking } else { st.cfg.side_breaking }
             if beh == .Break { return }
-            marrow.Core.cancel_event()
+            if beh == .NoBreak || st.runtime_overrides_dirty {
+                marrow.Core.cancel_event()
+            }
         }
         if !is_front || sd.item.is_blank() { return }
         let want: i64 = if sneaking { sd.max_stack.to_i64() } else { 1i64 }
@@ -1708,6 +1815,8 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrit
                 sl[0u64].world.set_caching_mode(sl[0u64].cfg.caching_mode)
                 sl[0u64].render.invalidate_icons()
                 sl[0u64].comparators_dirty = true
+                sl[0u64].runtime_overrides_dirty = true
+                hk_sync_runtime_overrides(mut sl[0u64])
                 if ce.sender_id != 0u32 {
                     let _ = marrow.WorldWrite.send_player_message(ce.sender_id, marrow.MSG_KIND_SYSTEM | marrow.MSG_FLAG_TRANSLATABLE, "command.extended_drawers.reload.success")
                 } else {
@@ -1791,6 +1900,8 @@ priv fn hk_on_world_load(mut st: EdLiveState) needs { marrow.Core, marrow.WorldR
 
     st.cfg = EdConfig.load_from_save()
     st.render.invalidate_icons()
+    st.runtime_overrides_dirty = true
+    hk_sync_runtime_overrides(mut st)
     hk_refresh_vcat(mut st)
     hk_reload_compression_overrides(mut st)
 
@@ -1896,6 +2007,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Net } {
             sl[0u64].world.set_caching_mode(sl[0u64].cfg.caching_mode)
             sl[0u64].render.invalidate_icons()
             sl[0u64].comparators_dirty = true
+            sl[0u64].runtime_overrides_dirty = true
             let _ = marrow.Ui.close_local_screen()
             sl[0u64].ui.reset()
         }
