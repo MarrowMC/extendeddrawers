@@ -1,0 +1,490 @@
+namespace extendeddrawers
+
+// Full `marrow.SimHost` integration tests exercising every lifecycle hook:
+// placement, single/double RMB, sneak-RMB vanilla toggle tags (`lava_bucket`,
+// `black_dye`), `on_item_action` sub-event flag guard, upgrades & limiter,
+// `on_block_attack` (Survival & Creative), `on_block_break` (keep & drop modes),
+// `on_craft_eval` (`copy_limiter` + remainder), `on_port_io`, `on_net_c2s`
+// (including spoofed/dead/rate-limit), `on_command_exec` (op vs non-op),
+// `on_screen_lifecycle` (`OPEN_CONFIG`), `on_item_tooltip`, `on_world_save`/
+// `on_world_load` (no ghost screen), and `on_world_render_instanced`.
+
+priv fn st_ev(hook_id: u16, pid: u32, x: i32, y: i32, z: i32, face: u8, flags: u32, bh: u64, ih: u64, mid: u32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.player_id = pid
+    ev.dim = 0i32
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.face = face
+    ev.flags = flags
+    ev.block_hash = bh
+    ev.item_hash = ih
+    ev.meta_id = mid
+    ev
+}
+
+priv fn st_seed_tags(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ids: IdCatalog) {
+    marrow.sim_add_tag(sim, ids.tag_toggle_lock, resource.key_from_bits(ids.item_hash(.Lock)))
+    marrow.sim_add_tag(sim, ids.tag_toggle_voiding, resource.key_from_bits(ids.lava_bucket))
+    marrow.sim_add_tag(sim, ids.tag_toggle_hidden, resource.key_from_bits(ids.black_dye))
+    marrow.sim_add_tag(sim, ids.tag_toggle_hidden, resource.key_from_bits(ids.ink_sac))
+    marrow.sim_add_tag(sim, ids.tag_toggle_duping, resource.key_from_bits(ids.item_hash(.DupeWand)))
+}
+
+test "ed_simhost_interactions_toggles_upgrades_and_persistence" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    st_seed_tags(sim, ids)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let s1: u64 = ids.block_hash(.SingleDrawer)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let t2: u64 = ids.item_hash(.T2Upgrade)
+    let lim_h: u64 = ids.item_hash(.Limiter)
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place single drawer at (0,64,0) facing SOUTH.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, (content.FACE_SOUTH.to_u32() | (ATTACH_WALL.to_u32() << 3u32)) << 8u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Put 10 diamonds in slot 0, 25 in slot 5, 5 in offhand (40); single RMB then double RMB!
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 10i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 5u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 25i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 40u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 5i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, dia, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        on_server_tick()
+    }
+    // Second click within insert_all_time (10 ticks) with empty hand sweeps slot 5 + offhand!
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 5u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 40u16))
+    }
+
+    // Sneak-RMB with vanilla lava_bucket toggles voiding and CANCELS (no lava spill!).
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, s1, ids.lava_bucket, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_interact() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Sneak-RMB with T2 upgrade installs it and consumes 1 in Survival.
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(t2), amount: 2i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(35u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, s1, t2, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Sub-event guard: EV_FLAG_ITEM_CRAFTED / STACK_ON_ME / USE_FIRST must NOT open EditLimiterScreen!
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(35u16, 1u32, 0i32, 64i32, 0i32, 255u8, marrow.EV_FLAG_ITEM_CRAFTED, 0u64, lim_h, 0u32))
+    provide { marrow.SimHost(sim) } { on_item_action() }
+    assert !std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Plain in-air limiter use queues EditLimiterScreen and cancels.
+    marrow.sim_set_event_context(sim, st_ev(35u16, 1u32, 0i32, 64i32, 0i32, 255u8, 0u32, 0u64, lim_h, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+        on_client_tick()
+        on_hud_2d()
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Creative LMB on front extracts 1 diamond & cancels; Survival LMB extracts 1 & does NOT cancel.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 4u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_attack() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).key.bits == dia
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 2i64
+    }
+    assert !std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // Save, wipe, reload -> 38 diamonds, voiding=true, T2 upgrade preserved, NO ghost screen!
+    provide { marrow.SimHost(sim) } {
+        on_world_save()
+        on_world_load()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].ui.kind == .None
+        assert !sl[0u64].ui.pending_limiter
+        assert sl[0u64].world.drawers.len() == 1u64
+        assert sl[0u64].world.drawers[0u64].slots[0u64].amount == 38i64
+        assert sl[0u64].world.drawers[0u64].slots[0u64].settings.voiding
+        assert sl[0u64].world.drawers[0u64].slots[0u64].settings.upgrade == .T2
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+}
+
+test "ed_simhost_craft_eval_port_io_commands_and_open_config" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let lim_h: u64 = ids.item_hash(.Limiter)
+    let s1: u64 = ids.block_hash(.SingleDrawer)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+
+    let set_mid: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        set_mid = sl[0u64].meta.intern_limiter(32i64)
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+
+    // .CraftEval copy_limiter: 1 set + 1 unset -> 1 set output + 1 set remainder in slot 0.
+    let slots: Vec<marrow.StackHandle> = Vec.new<marrow.StackHandle>()
+    slots.push(marrow.StackHandle { key: resource.key_from_bits(lim_h), amount: 1i64, aux_val: set_mid.to_u64() })
+    slots.push(marrow.StackHandle { key: resource.key_from_bits(lim_h), amount: 1i64, aux_val: 0u64 })
+    marrow.sim_set_craft_input(sim, .Some(marrow.CraftInput {
+        recipe_hash: ids.recipe_copy_limiter,
+        width: 2u8,
+        height: 1u8,
+        slots: move slots,
+    }))
+    provide { marrow.SimHost(sim) } { on_craft_eval() }
+    let .Some(co) = marrow.sim_take_craft_output(sim) else { assert false; return }
+    assert co.result.key.bits == lim_h && co.result.amount == 1i64
+    assert co.remainders.len() == 2u64 && co.remainders[0u64].amount == 1i64 && co.remainders[1u64].amount == 0i64
+
+    // .PortIo insert & extract on a placed single drawer.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_INSERT,
+        domain: marrow.PORT_DOMAIN_ITEM,
+        face: mesh.FACE_NONE,
+        simulate: false,
+        query_face: mesh.FACE_NONE,
+        dim: 0i32, x: 2i32, y: 64i32, z: 0i32,
+        slot_start: marrow.PORT_IO_SLOT_ANY,
+        meta_id: 0u32,
+        resource_hash: dia,
+        amount: 64i64,
+    }))
+    provide { marrow.SimHost(sim) } { on_port_io() }
+
+    // Command permission check: perm 2 denied on /extended_drawers reload (needs 3), perm 3 allowed.
+    marrow.sim_set_command_text(sim, "extended_drawers reload")
+    marrow.sim_set_event_context(sim, st_ev(39u16, 1u32, 0i32, 64i32, 0i32, 0u8, 2u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("extendeddrawers.storage.drawerCapacity", "2048")
+        on_command_exec()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].cfg.drawer_capacity == 1024i64 // denied!
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_event_context(sim, st_ev(39u16, 1u32, 0i32, 64i32, 0i32, 0u8, 3u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_command_exec()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].cfg.drawer_capacity == 2048i64 // reloaded!
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+
+    // OPEN_CONFIG via HOOK_SCREEN_LIFECYCLE (ignores other mod, opens for extendeddrawers).
+    marrow.sim_set_command_text(sim, "")
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: 0u32,
+        flags: marrow.SCREEN_EV_IN_WORLD,
+        width: 640u16,
+        height: 360u16,
+        class_hash: 0u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: std.hash.xxh64("othermod", 0u64),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].ui.kind == .None
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG,
+        screen_kind: 0u32,
+        flags: marrow.SCREEN_EV_IN_WORLD,
+        width: 640u16,
+        height: 360u16,
+        class_hash: 0u64,
+        parent_class_hash: 0u64,
+        target_mod_hash: std.hash.xxh64(ED_MOD_ID, 0u64),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        on_hud_2d()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].ui.kind == .Config
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_screen_event(sim, .None)
+
+    // Render check: camera in front of (2,64,0) facing SOUTH emits 1 item + 1 text.
+    let cam: marrow.CameraPose = marrow.camera_pose_empty()
+    cam.x = 2.5f64; cam.y = 64.5f64; cam.z = 3.0f64; cam.dim = 0i32
+    marrow.sim_set_camera_pose(sim, cam)
+    provide { marrow.SimHost(sim) } { on_world_render_instanced() }
+    let (wi_n, wt_n): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim) { s =>
+        (s.world_item_draws.len(), s.world_text_draws.len())
+    }
+    assert wi_n == 1u64 && wt_n == 1u64
+}
+
+test "ed_simhost_break_modes_c2s_security_tooltip_and_config" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    st_seed_tags(sim, ids)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let s1: u64 = ids.block_hash(.SingleDrawer)
+    let lim_h: u64 = ids.item_hash(.Limiter)
+    let t1: u64 = ids.item_hash(.T1Upgrade)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let ch: u64 = marrow.channel_hash(ED_NET_CHANNEL_NAME)
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        // Config save/load round-trip + invalid draft rejection.
+        let c: EdConfig = EdConfig.defaults()
+        c.drawer_capacity = 4096i64
+        c.front_breaking = .NoBreak
+        c.caching_mode = .Smart
+        c.small_item_scale = 0.55f32
+        c.save_to_store()
+        let (lc, lerr): (EdConfig, str) = EdConfig.load_checked()
+        assert lerr.is_empty()
+        assert lc.drawer_capacity == 4096i64 && lc.front_breaking == .NoBreak && lc.caching_mode == .Smart
+        let draft: ConfigDraft = ConfigDraft.from_cfg(lc)
+        assert draft.try_build().is_some()
+        draft.s_insert_time = "99".clone()
+        assert draft.try_build().is_none()
+        draft.s_insert_time = "10".clone()
+        draft.s_locked_icon = "BAD:ICON".clone()
+        assert draft.try_build().is_none()
+        EdConfig.defaults().save_to_store()
+        on_config_reload()
+    }
+
+    // C2S SetLimiter: valid, non-limiter ignored, spoofed slot ignored, garbage ignored.
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(lim_h), amount: 1i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 1u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 1i64, aux_val: 0u64 })
+    }
+    let p_set: Vec<u8> = encode_c2s(.SetLimiter { slot: 0u8, limit: 77i64 })
+    let p_bad_item: Vec<u8> = encode_c2s(.SetLimiter { slot: 1u8, limit: 77i64 })
+    let p_bad_slot: Vec<u8> = encode_c2s(.SetLimiter { slot: 9u8, limit: 77i64 })
+    marrow.sim_push_packet(sim, ch, 1u32, p_set.view_of())
+    marrow.sim_push_packet(sim, ch, 1u32, p_bad_item.view_of())
+    marrow.sim_push_packet(sim, ch, 1u32, p_bad_slot.view_of())
+    marrow.sim_push_packet(sim, ch, 1u32, [0xFFu8, 0x00u8])
+    let lim_mid: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        let sh0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let sh1: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 1u16)
+        lim_mid = (sh0.aux_val & 0xFFFF_FFFFu64).to_u32()
+        assert lim_mid != 0u32 && sh1.aux_val == 0u64
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].meta.get_limiter(lim_mid) == .Some(77i64)
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+
+    // Dead player C2S rejected.
+    let dead: marrow.PlayerVitals = marrow.player_vitals_empty()
+    dead.health = 0.0f32
+    let _ = marrow.sim_set_player_vitals(sim, 1u32, .Some(dead))
+    let p_clr: Vec<u8> = encode_c2s(.SetLimiter { slot: 0u8, limit: -1i64 })
+    marrow.sim_push_packet(sim, ch, 1u32, p_clr.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == lim_mid.to_u64()
+    }
+    dead.health = 20.0f32
+    let _ = marrow.sim_set_player_vitals(sim, 1u32, .Some(dead))
+
+    // Rate limit: 40 packets in one tick -> packet #40 (clear) is dropped after 32.
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    let rk: u32 = 0u32
+    while rk < 32u32 {
+        marrow.sim_push_packet(sim, ch, 1u32, p_set.view_of())
+        rk += 1u32
+    }
+    marrow.sim_push_packet(sim, ch, 1u32, p_clr.view_of())
+    provide { marrow.SimHost(sim) } {
+        on_net_c2s()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == lim_mid.to_u64()
+    }
+
+    // Place drawer, install limiter(77) + T1 upgrade, verify empty-hand sneak-RMB
+    // removes limiter FIRST (preserving limit=77), then upgrade SECOND.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 5i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+    marrow.sim_set_event_context(sim, st_ev(35u16, 1u32, 5i32, 64i32, 0i32, content.FACE_SOUTH, 1u32 | 16u32, s1, lim_h, lim_mid))
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(t1), amount: 1i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, st_ev(35u16, 1u32, 5i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, s1, t1, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_item_action()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+    }
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 5i32, 64i32, 0i32, content.FACE_SOUTH, 1u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        let got: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert got.key.bits == lim_h && got.amount == 1i64 && got.aux_val != 0u64
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.stack_handle_empty())
+        let tk: u32 = 0u32
+        while tk < 5u32 { on_server_tick(); tk += 1u32 }
+        on_block_interact()
+        let got2: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert got2.key.bits == t1 && got2.amount == 1i64
+    }
+
+    // Creative break with 100 diamonds and dropDrawersInCreative=true drops 1 MCP1 drawer.
+    let drawer_mid: u32 = 0u32
+    provide { marrow.SimHost(sim) } {
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 5i32, 64i32, 0i32)) ?? 0u64
+        sl[0u64].world.drawers[di].slots[0u64].item = ItemKey.new(dia, 0u32)
+        sl[0u64].world.drawers[di].slots[0u64].amount = 100i64
+        sl[0u64].world.drawers[di].slots[0u64].settings.locked = true
+        drawer_mid = sl[0u64].meta.intern_drawer(sl[0u64].world.drawers[di])
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 5i32, 64i32, 0i32, 0u8, 4u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { s => s.dropped_items.len() } == 1u64
+
+    // drawersDropContentsOnBreak=true: 100 diamonds -> 64 + 36 + 1 empty drawer (3 drops, zero dupe!).
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 6i32, 64i32, 0i32, content.FACE_SOUTH, 16u32, s1, s1, drawer_mid))
+    provide { marrow.SimHost(sim) } {
+        on_block_place()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        sl[0u64].cfg.drawers_drop_contents_on_break = true
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 6i32, 64i32, 0i32)) ?? 0u64
+        assert sl[0u64].world.drawers[di].slots[0u64].amount == 100i64
+        sl[0u64].world.drawers[di].slots[0u64].set_locked(false)
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 6i32, 64i32, 0i32, 0u8, 0u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    let (dn_after, last_key_bits): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim) { s =>
+        let n: u64 = s.dropped_items.len()
+        (n, if n > 0u64 { s.dropped_items[n - 1u64].stack.key.bits } else { 0u64 })
+    }
+    assert dn_after == 4u64 && last_key_bits == s1 // plain empty drawer (meta_id == 0)!
+
+    // Exercise tooltip (limiter + drawer with Shift), join/leave, chunk, s2c, input, shutdown.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+        let tc: marrow.TooltipContext = marrow.tooltip_context_empty()
+        tc.kind = marrow.TOOLTIP_KIND_LINES
+        tc.item_hash = s1
+        tc.meta_id = drawer_mid
+        tc.flags = marrow.TOOLTIP_FLAG_SHIFT
+        marrow.sim_set_tooltip_context(mut s, .Some(tc))
+    }
+    let s2c_cfg: [u8; 1] = [PKT_S2C_OPEN_CONFIG]
+    marrow.sim_push_packet(sim, ch, 0u32, s2c_cfg)
+    provide { marrow.SimHost(sim) } {
+        on_item_tooltip()
+        on_player_join()
+        on_player_leave()
+        on_chunk_unload()
+        on_chunk_load()
+        on_net_s2c()
+        on_input()
+        on_shutdown()
+    }
+}
+
+test "ed_simhost_shadow_access_point_and_drawercache_cmd" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    st_seed_tags(sim, ids)
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.0f64, z: 2.5f64 })
+    let s1: u64 = ids.block_hash(.SingleDrawer)
+    let ap: u64 = ids.block_hash(.AccessPoint)
+    let sh: u64 = ids.block_hash(.ShadowDrawer)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let em: u64 = content.id_hash_full("minecraft:emerald")
+
+    provide { marrow.SimHost(sim) } { reset_live_state(); on_init() }
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ap, ap, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, sh, sh, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+
+    // Set shadow drawer filter to diamond (does NOT consume held diamond!).
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 12i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 2u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 8i64, aux_val: 0u64 })
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 3u16, marrow.StackHandle { key: resource.key_from_bits(em), amount: 5i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 2i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, sh, dia, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 12i64
+    }
+    // Single + double RMB on access point inserts 12 + 8 diamonds, leaves 5 emeralds alone!
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ap, dia, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_interact(); on_server_tick() }
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, ap, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        on_server_tick()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 2u16))
+        assert marrow.WorldRead.player_slot_get(1u32, 3u16).amount == 5i64
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].world.shadows[0u64].count_cache == 20i64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    // /drawercache 1 64 0 check with perm 2 succeeds; /drawercache with perm 1 is denied.
+    marrow.sim_set_command_text(sim, "drawercache 1 64 0 check")
+    marrow.sim_set_event_context(sim, st_ev(39u16, 1u32, 0i32, 64i32, 0i32, 0u8, 2u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_command_exec() }
+    marrow.sim_set_event_context(sim, st_ev(39u16, 1u32, 0i32, 64i32, 0i32, 0u8, 1u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_command_exec() }
+}

@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "L": "#minecraft:logs",
+    "P": "#minecraft:planks"
+  },
+  "pattern": [
+    "LPL",
+    "PPP",
+    "LPL"
+  ],
+  "result": {
+    "count": 8,
+    "id": "extended_drawers:connector"
+  }
+}

@@ -1,0 +1,99 @@
+// Unofficial Marrow port of MattiDragon/ExtendedDrawers (Apache-2.0, 5.3.0-mc.26.4.1).
+// Not made by, endorsed by, or affiliated with MattiDragon or Mojang Studios.
+Mod {
+    id: "extendeddrawers"
+    name: "Extended Drawers (Unofficial Marrow Port)"
+    version: "0.0.1"
+    description: "Simple, scalable drawer storage: single, double, quad, compacting, and shadow drawers, access points, connectors, upgrades, capacity limiters, and locks. Unofficial Marrow port of Extended Drawers 5.3.0."
+    license: "Apache-2.0"
+    authors: ["MarrowMC", "MattiDragon (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/extendeddrawers" },
+        Credit { name: "MattiDragon (upstream)", role: "Author", homepage: "https://github.com/MattiDragon/ExtendedDrawers" },
+        Credit { name: "Sea_Kerman (upstream)", role: "Contributor", homepage: "https://github.com/MattiDragon/ExtendedDrawers" },
+        Credit { name: "LordDeatHunter (alt textures)", role: "Contributor", homepage: "https://github.com/MattiDragon/ExtendedDrawers" },
+    ]
+    icon: "assets/extended_drawers/icon.png"
+    repo: "https://github.com/MarrowMC/extendeddrawers"
+    homepage: "https://github.com/MarrowMC/extendeddrawers"
+    issues: "https://github.com/MarrowMC/extendeddrawers/issues"
+    links: [
+        Link { key: "modmenu.source", url: "https://github.com/MarrowMC/extendeddrawers" },
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/extended-drawers" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/extended-drawers" },
+        Link { key: "upstream", url: "https://github.com/MattiDragon/ExtendedDrawers" },
+    ]
+    side: .Both
+    sdk: "^0.3.7"
+    mc: ["26.4.1"]
+    namespaces: ["extended_drawers"]
+    has_config_screen: true
+    caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ServerTick,
+        .ClientTick,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .BlockPlace,
+        .BlockBreak,
+        .BlockInteract,
+        .BlockAttack,
+        .ChunkLoad,
+        .ChunkUnload,
+        .WorldLoad,
+        .WorldSave,
+        .WorldRenderInstanced,
+        .Hud2d,
+        .ItemTooltip,
+        .NetC2s,
+        .NetS2c,
+        .ItemAction,
+        .ConfigReload,
+        .CommandExec,
+        .ScreenLifecycle,
+        .PortIo,
+        .CraftEval,
+    ]
+    commands: [
+        Command {
+            name: "extended_drawers"
+            side: .Server
+            perm_level: 0
+            executable: false
+            children: [
+                Literal { name: "reload", perm_level: 3, executable: true },
+                Literal { name: "config", perm_level: 0, executable: true },
+            ]
+        },
+        Command {
+            name: "drawercache"
+            side: .Server
+            perm_level: 2
+            executable: false
+            children: [
+                Arg {
+                    name: "pos"
+                    kind: .BlockPos
+                    perm_level: 2
+                    executable: false
+                    children: [
+                        Literal { name: "print", perm_level: 2, executable: true },
+                        Literal { name: "check", perm_level: 2, executable: true },
+                        Literal {
+                            name: "update"
+                            perm_level: 2
+                            executable: true
+                            children: [
+                                Literal { name: "force", perm_level: 2, executable: true },
+                            ]
+                        },
+                    ]
+                },
+            ]
+        },
+    ]
+    deps: []
+}

@@ -1,0 +1,147 @@
+namespace extendeddrawers
+
+// Client-side `HOOK_ITEM_TOOLTIP` matching upstream `LimiterItem`,
+// `LimiterLimitComponent`, `DrawerContentsComponent`, and `DrawerSlotComponent`.
+
+priv const TT_GRAY: u32 = 0xAAAA_AAFFu32
+priv const TT_AQUA: u32 = 0x55FF_FFFFu32
+
+priv fn tt_hover_name(key: ItemKey, ids: IdCatalog, ic: ItemCatalog) -> str needs { marrow.WorldRead } {
+    if key.is_blank() { return "Air".clone() }
+    let buf: [u8; 192] = [0u8; 192]
+    let n: u32 = marrow.WorldRead.item_text_for(key.item_hash, key.meta_id, marrow.ITEM_TEXT_DISPLAY_NAME, 0u32, mut buf)
+    if n > 0u32 && n.to_u64() <= 192u64 {
+        let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if s_opt is .Some(s) {
+            if !s.is_empty() { return s }
+        }
+    }
+    ic.name_of(ids, key.item_hash)
+}
+
+priv fn tt_vlhd(ms: ModifierSettings) -> str {
+    let s: str = "".clone()
+    s.push(if ms.voiding { "§fV" } else { "§8V" })
+    s.push(if ms.locked { "§fL" } else { "§8L" })
+    s.push(if ms.hidden { "§fH" } else { "§8H" })
+    if ms.duping { s.push("§fD") }
+    s
+}
+
+/// Renders tooltips for `limiter`, `single_drawer`, `double_drawer`, `quad_drawer`,
+/// and `compacting_drawer` items during `HOOK_ITEM_TOOLTIP`.
+pub fn render_item_tooltip(
+    ctx: marrow.TooltipContext,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    mut meta: EdMetaStore,
+) needs { marrow.Ui, marrow.WorldRead } {
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES { return }
+    if (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 { return }
+    let h: u64 = ctx.item_hash
+    if h == 0u64 { return }
+    let shift: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32
+
+    // 1. Capacity Limiter.
+    if h == ids.item_hash(.Limiter) {
+        if ctx.meta_id != 0u32 { meta.hydrate_from_host(ctx.meta_id) }
+        match meta.get_limiter(ctx.meta_id) {
+            .Some(lim) => {
+                let _ = marrow.Ui.tooltip_add_line("Limit: ${lim}", TT_GRAY, 0u8)
+            }
+            .None => {
+                let _ = marrow.Ui.tooltip_add_line("Unset", TT_GRAY, marrow.TOOLTIP_STYLE_ITALIC)
+            }
+        }
+        return
+    }
+
+    // 2. Standard and compacting drawers.
+    let .Some(bk) = ids.find_block(h) else { return }
+    if !block_is_storage_drawer(bk) || ctx.meta_id == 0u32 { return }
+    meta.hydrate_from_host(ctx.meta_id)
+
+    if bk == .CompactingDrawer {
+        let .Some(dc) = meta.get_compacting_contents(ctx.meta_id) else { return }
+        if dc.slots.is_empty() { return }
+        let sl: DrawerSlot = dc.slots[0u64]
+        if sl.is_empty_state() { return }
+        if shift {
+            if sl.settings.upgrade != .None {
+                let un: str = upgrade_tier_name(sl.settings.upgrade)
+                let _ = marrow.Ui.tooltip_add_line("[${un}]", TT_AQUA, 0u8)
+            }
+            let mods: str = tt_vlhd(sl.settings)
+            let _ = marrow.Ui.tooltip_add_line("§7Modifiers: ${mods}", TT_GRAY, 0u8)
+        } else {
+            let _ = marrow.Ui.tooltip_add_line("Press SHIFT for modifiers", TT_GRAY, 0u8)
+        }
+        let _ = marrow.Ui.tooltip_add_line(" ", TT_GRAY, 0u8)
+        let _ = marrow.Ui.tooltip_add_line("Contains:", TT_GRAY, 0u8)
+        if sl.item.is_blank() {
+            let _ = marrow.Ui.tooltip_add_line(" - §oEmpty", TT_GRAY, 0u8)
+        } else {
+            let nm: str = tt_hover_name(sl.item, ids, ic)
+            let _ = marrow.Ui.tooltip_add_line(" - ${sl.amount} ${nm}", TT_GRAY, 0u8)
+        }
+        return
+    }
+
+    let .Some(dc) = meta.get_drawer_contents(ctx.meta_id) else { return }
+    let any_active: bool = false
+    let any_item: bool = false
+    let i: u64 = 0u64
+    while i < dc.slots.len() {
+        let sl: DrawerSlot = dc.slots[i]
+        if !sl.is_empty_state() {
+            any_active = true
+            if !sl.item.is_blank() { any_item = true }
+        }
+        i += 1u64
+    }
+    if !any_active { return }
+    if !shift {
+        let _ = marrow.Ui.tooltip_add_line("Press SHIFT for modifiers", TT_GRAY, 0u8)
+        if any_item {
+            let _ = marrow.Ui.tooltip_add_line(" ", TT_GRAY, 0u8)
+        }
+    }
+    if any_item || shift {
+        let _ = marrow.Ui.tooltip_add_line("Contains:", TT_GRAY, 0u8)
+    }
+    let j: u64 = 0u64
+    while j < dc.slots.len() {
+        let sl: DrawerSlot = dc.slots[j]
+        j += 1u64
+        if sl.is_empty_state() { continue }
+        let line: str = if !sl.item.is_blank() {
+            let nm: str = tt_hover_name(sl.item, ids, ic)
+            "§7 - ${sl.amount} ${nm}"
+        } else if shift {
+            "§7 - §oEmpty§r".clone()
+        } else {
+            continue
+        }
+        if shift {
+            let mods: str = tt_vlhd(sl.settings)
+            line.push("  ")
+            line.push(mods)
+            if sl.settings.upgrade != .None {
+                let un: str = upgrade_tier_name(sl.settings.upgrade)
+                line.push(" §b[")
+                line.push(un)
+                line.push("]")
+            }
+            if sl.settings.has_limiter {
+                if sl.settings.limiter_limit < ED_NO_LIMIT {
+                    line.push(" §6(Limit: ${sl.settings.limiter_limit})")
+                } else {
+                    line.push(" §6(Limiter)")
+                }
+            }
+        }
+        let _ = marrow.Ui.tooltip_add_line(line, TT_GRAY, 0u8)
+    }
+}

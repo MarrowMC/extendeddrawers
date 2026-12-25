@@ -1,0 +1,397 @@
+namespace extendeddrawers
+
+// Dynamic multi-slot `PortBus` (`.PortIo`, `PORT_FLAG_DYNAMIC`) and vanilla
+// hopper/dropper/hopper-minecart (`MarrowPortWorldlyContainer`) bridge for
+// standard drawers, compacting drawers, access points, and shadow drawers.
+
+/// One registered dynamic `PortBus` endpoint.
+@derive(Copy, Eq)
+pub struct EdPortEndpoint {
+    /// Block coordinate.
+    pub pos: BlockCoord
+    /// Last published `PORT_FLAG_*` mask.
+    pub flags: u32
+}
+
+/// Logical slot view returned by `ed_port_query_slots`.
+@derive(Copy, Eq)
+pub struct EdPortSlotView {
+    /// Item identity (blank when empty).
+    pub key: ItemKey
+    /// Reported count (clamped to `ED_I64_MAX`).
+    pub amount: i64
+    /// Slot capacity.
+    pub capacity: i64
+    /// True when locked or filtered.
+    pub filtered: bool
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_find(eps: Vec<EdPortEndpoint>, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        if eps[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registers (or updates flags on) a `PORT_FLAG_DYNAMIC` item endpoint at `pos`.
+pub fn portbus_register_dynamic(
+    mut eps: Vec<EdPortEndpoint>,
+    pos: BlockCoord,
+    filtered: bool,
+) needs { marrow.WorldWrite } {
+    let want: u32 = marrow.PORT_FLAG_DYNAMIC | (if filtered { marrow.PORT_FLAG_FILTERED } else { 0u32 })
+    if pb_find(eps, pos) is .Some(ei) {
+        if eps[ei].flags != want {
+            if marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, want) {
+                eps[ei].flags = want
+            }
+        }
+        return
+    }
+    if marrow.WorldWrite.port_register(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, ED_I32_MAX) {
+        let _ = marrow.WorldWrite.port_set_flags(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, want)
+        eps.push(EdPortEndpoint { pos, flags: want })
+    }
+}
+
+/// Unregisters the `PortBus` endpoint at `pos` if tracked.
+pub fn portbus_unregister_one(mut eps: Vec<EdPortEndpoint>, pos: BlockCoord) needs { marrow.WorldWrite } {
+    let .Some(ei) = pb_find(eps, pos) else { return }
+    let _ = marrow.WorldWrite.port_unregister(pos.dim, pos.x, pos.y, pos.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let last: u64 = eps.len() - 1u64
+    if ei != last { eps[ei] = eps[last] }
+    let _ = try { eps.pop()? } catch { NotFound { .. } => EdPortEndpoint { pos, flags: 0u32 } }
+}
+
+/// Unregisters all tracked `PortBus` endpoints.
+pub fn portbus_unregister_all(mut eps: Vec<EdPortEndpoint>) needs { marrow.WorldWrite } {
+    let i: u64 = 0u64
+    while i < eps.len() {
+        let p: BlockCoord = eps[i].pos
+        let _ = marrow.WorldWrite.port_unregister(p.dim, p.x, p.y, p.z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        i += 1u64
+    }
+    eps.clear()
+}
+
+/// Registers dynamic `PortBus` endpoints for every drawer, shadow drawer, and access point in `w`.
+pub fn portbus_register_all(mut eps: Vec<EdPortEndpoint>, w: EdWorld) needs { marrow.WorldWrite } {
+    let di: u64 = 0u64
+    while di < w.drawers.len() {
+        portbus_register_dynamic(mut eps, w.drawers[di].pos, w.drawers[di].any_locked())
+        di += 1u64
+    }
+    let si: u64 = 0u64
+    while si < w.shadows.len() {
+        portbus_register_dynamic(mut eps, w.shadows[si].pos, true)
+        si += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < w.access_points.len() {
+        portbus_register_dynamic(mut eps, w.access_points[ai].pos, false)
+        ai += 1u64
+    }
+}
+
+/// Builds a `resource.ResourceStack` suitable for `WorldWrite.drop_item` (full `xxh64`
+/// when plain, folded `id28` + `meta_id` when carrying `MCP1` components).
+@budget(max_heap_allocs: 0)
+pub fn ed_make_drop_stack(item_hash: u64, meta_id: u32, amount: i64) -> resource.ResourceStack {
+    let key: resource.ResourceKey = if meta_id == 0u32 {
+        resource.key_from_bits(item_hash)
+    } else {
+        resource.key_new(.Item, content.canonical_fold_id28(item_hash), meta_id)
+    }
+    resource.stack_new(key, amount)
+}
+
+priv fn pb_push_comp_views(d: DrawerNode, cfg: EdConfig, filter: Option<ItemKey>, mut out: Vec<EdPortSlotView>) {
+    // Iterate highest-to-lowest tier matching upstream `CompactingDrawerStorage.StorageIterator`.
+    if d.comp.base_item.is_blank() {
+        if filter.is_none() || !d.comp.settings.locked {
+            out.push(EdPortSlotView {
+                key: ItemKey.blank(),
+                amount: 0i64,
+                capacity: d.comp.capacity(cfg),
+                filtered: d.comp.settings.locked || filter.is_some(),
+            })
+        }
+        return
+    }
+    let idx: i32 = d.comp.active_count.to_i32() - 1i32
+    while idx >= 0i32 {
+        let u: u64 = idx.to_u64()
+        let sl: CompactingSlot = d.comp.slots[u]
+        if !sl.blocked {
+            let ok: bool = match filter {
+                .Some(fk) => sl.item == fk,
+                .None => true,
+            }
+            if ok {
+                out.push(EdPortSlotView {
+                    key: sl.item,
+                    amount: d.comp.slot_reported_amount(u),
+                    capacity: d.comp.slot_capacity(u, cfg),
+                    filtered: d.comp.settings.locked || filter.is_some(),
+                })
+            }
+        }
+        idx -= 1i32
+    }
+}
+
+/// Queries logical `PortBus` slot views for a drawer, compacting drawer, access point, or shadow drawer.
+pub fn ed_port_query_slots(mut w: EdWorld, pos: BlockCoord, cfg: EdConfig) -> Vec<EdPortSlotView> {
+    let out: Vec<EdPortSlotView> = Vec.new<EdPortSlotView>()
+    if w.find_drawer(pos) is .Some(di) {
+        let d: DrawerNode = w.drawers[di]
+        if d.is_compacting() {
+            pb_push_comp_views(d, cfg, .None, mut out)
+        } else {
+            let sc: u8 = d.std_slot_count()
+            let s: u64 = 0u64
+            while s < sc.to_u64() {
+                let sl: DrawerSlot = d.slots[d.sorted_order[s].to_u64()]
+                out.push(EdPortSlotView {
+                    key: sl.item,
+                    amount: sl.reported_amount(),
+                    capacity: sl.capacity(sc, cfg),
+                    filtered: sl.settings.locked,
+                })
+                s += 1u64
+            }
+        }
+        return out
+    }
+    let filter_opt: Option<ItemKey> = if w.find_shadow(pos) is .Some(si) {
+        let fk: ItemKey = w.shadows[si].item
+        if fk.is_blank() { return out }
+        .Some(fk)
+    } else if w.find_access_point(pos).is_some() {
+        .None
+    } else {
+        return out
+    }
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if d.loaded {
+                if pr.is_compacting && d.is_compacting() {
+                    pb_push_comp_views(d, cfg, filter_opt, mut out)
+                } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                    let sl: DrawerSlot = d.slots[pr.slot.to_u64()]
+                    let ok: bool = match filter_opt {
+                        .Some(fk) => sl.item == fk || (sl.item.is_blank() && !sl.settings.locked),
+                        .None => true,
+                    }
+                    if ok {
+                        out.push(EdPortSlotView {
+                            key: sl.item,
+                            amount: sl.reported_amount(),
+                            capacity: sl.capacity(d.std_slot_count(), cfg),
+                            filtered: sl.settings.locked || filter_opt.is_some(),
+                        })
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Inserts `stack` into a `PortBus` endpoint at `pos` (drawer, access point, or shadow drawer).
+pub fn ed_port_insert(
+    mut w: EdWorld,
+    pos: BlockCoord,
+    slot_hint: u32,
+    stack: EdStack,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+    cm: CompressionManager,
+    ic: ItemCatalog,
+) -> InsertOutcome {
+    if stack.is_empty() || !can_store { return InsertOutcome.zero() }
+    if w.find_drawer(pos) is .Some(di) {
+        let d: DrawerNode = w.drawers[di]
+        let r: InsertOutcome = if slot_hint != marrow.PORT_IO_SLOT_ANY && !d.is_compacting() && slot_hint < d.std_slot_count().to_u32() {
+            let mapped: u64 = d.sorted_order[slot_hint.to_u64()].to_u64()
+            let sr: InsertOutcome = if !d.slots[mapped].item.is_blank() { d.slots[mapped].insert(stack, d.std_slot_count(), false, can_store, simulate, cfg) } else { InsertOutcome.zero() }
+            if sr.accepted > 0i64 {
+                if !simulate && sr.sorting_changed { d.sort_slots() }
+                sr
+            } else {
+                d.insert_any(stack, can_store, simulate, cfg, cm, ic)
+            }
+        } else {
+            d.insert_any(stack, can_store, simulate, cfg, cm, ic)
+        }
+        if !simulate && r.accepted > 0i64 {
+            w.drawers[di] = d
+            w.schedule_update(pos, if r.sorting_changed { .Content } else { .Count })
+            w.revision += 1u64
+        }
+        return r
+    }
+    if w.find_shadow(pos).is_some() {
+        return w.shadow_insert(pos, stack, can_store, simulate, cfg, cm, ic)
+    }
+    if w.find_access_point(pos).is_some() {
+        return w.network_insert(pos, stack, can_store, simulate, cfg, cm, ic)
+    }
+    InsertOutcome.zero()
+}
+
+/// Extracts `item` from a `PortBus` endpoint at `pos` (drawer, access point, or shadow drawer).
+pub fn ed_port_extract(
+    mut w: EdWorld,
+    pos: BlockCoord,
+    slot_hint: u32,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    if item.is_blank() || max_amount <= 0i64 { return ExtractOutcome.zero() }
+    if w.find_drawer(pos) is .Some(di) {
+        let d: DrawerNode = w.drawers[di]
+        let r: ExtractOutcome = if slot_hint != marrow.PORT_IO_SLOT_ANY && !d.is_compacting() && slot_hint < d.std_slot_count().to_u32() {
+            let su: u64 = d.sorted_order[slot_hint.to_u64()].to_u64()
+            if d.slots[su].item == item {
+                let sr: ExtractOutcome = d.slots[su].extract(item, max_amount, simulate)
+                if !simulate && sr.sorting_changed { d.sort_slots() }
+                sr
+            } else {
+                d.extract_any(item, max_amount, simulate)
+            }
+        } else {
+            d.extract_any(item, max_amount, simulate)
+        }
+        if !simulate && r.real_removed > 0i64 {
+            w.drawers[di] = d
+            w.schedule_update(pos, if r.sorting_changed { .Content } else { .Count })
+            w.revision += 1u64
+        }
+        return r
+    }
+    if w.find_shadow(pos).is_some() {
+        return w.shadow_extract(pos, item, max_amount, simulate)
+    }
+    if w.find_access_point(pos).is_some() {
+        return w.network_extract(pos, item, max_amount, simulate)
+    }
+    ExtractOutcome.zero()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pb_has_blank_compacting(w: EdWorld, pos: BlockCoord) -> bool {
+    if w.find_drawer(pos) is .Some(di) {
+        return w.drawers[di].is_compacting() && w.drawers[di].comp.is_blank()
+    }
+    if w.find_graph(pos) is .Some(gi) {
+        let i: u64 = 0u64
+        while i < w.graphs[gi].nodes.len() {
+            if w.find_drawer(w.graphs[gi].nodes[i]) is .Some(di) {
+                if w.drawers[di].is_compacting() && w.drawers[di].comp.is_blank() { return true }
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Handles one synchronous `.PortIo` request and sends the reply.
+/// Returns `true` when persistent world state was mutated.
+pub fn handle_port_io_request(
+    req: marrow.PortIoRequest,
+    mut w: EdWorld,
+    mut meta: EdMetaStore,
+    cfg: EdConfig,
+    ids: IdCatalog,
+    ic: ItemCatalog,
+    mut cm: CompressionManager,
+    is_shulker: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if req.domain != marrow.PORT_DOMAIN_ITEM {
+        let _ = marrow.port_io_reply_amount(0i64)
+        return false
+    }
+    let pos: BlockCoord = BlockCoord.new(req.dim, req.x, req.y, req.z)
+    if req.op == marrow.PORT_IO_OP_QUERY {
+        let all: Vec<EdPortSlotView> = ed_port_query_slots(mut w, pos, cfg)
+        let total: u64 = all.len()
+        let start: u64 = req.slot_start.to_u64()
+        let want: u64 = if req.amount <= 0i64 {
+            0u64
+        } else if req.amount.to_u64() > marrow.PORT_IO_MAX_SLOTS {
+            marrow.PORT_IO_MAX_SLOTS
+        } else {
+            req.amount.to_u64()
+        }
+        let page: Vec<marrow.PortSlotView> = Vec.new<marrow.PortSlotView>()
+        if start < total && want > 0u64 {
+            let end: u64 = if total - start < want { total } else { start + want }
+            let i: u64 = start
+            while i < end {
+                let sv: EdPortSlotView = all[i]
+                page.push(marrow.PortSlotView {
+                    resource_hash: sv.key.item_hash,
+                    amount: sv.amount,
+                    capacity: sv.capacity,
+                    meta_id: sv.key.meta_id,
+                    flags: if sv.filtered { marrow.PORT_FLAG_FILTERED } else { 0u32 },
+                })
+                i += 1u64
+            }
+        }
+        let _ = marrow.port_io_reply_slots(total.to_u32(), page.view_of())
+        return false
+    }
+    if req.op == marrow.PORT_IO_OP_INSERT {
+        if req.resource_hash == 0u64 || req.amount <= 0i64 || req.meta_id == ED_META_INVALID {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        if req.meta_id != 0u32 { meta.hydrate_from_host(req.meta_id) }
+        let key: ItemKey = ItemKey.new(req.resource_hash, req.meta_id)
+        let has_dc: bool = meta.has_drawer_contents(req.meta_id)
+        let ok_store: bool = can_store_in_drawer(key, is_shulker, has_dc, ids, cfg)
+        if !ok_store {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let ms: u16 = match marrow.WorldRead.item_details_for(req.resource_hash, req.meta_id) {
+            .Some(det) => if det.max_stack > 0u32 && det.max_stack <= 255u32 { det.max_stack.to_u16() } else { ic.max_stack_of(req.resource_hash) },
+            .None => ic.max_stack_of(req.resource_hash),
+        }
+        // Pre-resolve compression ladder only when a blank compacting drawer may receive this item.
+        if cm.lookup(key).is_none() && pb_has_blank_compacting(w, pos) {
+            let _ = cm.get_or_build(key, req.dim)
+        }
+        let offer: EdStack = EdStack.of_key(key, ms, req.amount)
+        let r: InsertOutcome = ed_port_insert(mut w, pos, req.slot_start, offer, true, req.simulate, cfg, cm, ic)
+        let _ = marrow.port_io_reply_amount(r.accepted)
+        return !req.simulate && r.accepted > 0i64
+    }
+    if req.op == marrow.PORT_IO_OP_EXTRACT {
+        if req.resource_hash == 0u64 || req.amount <= 0i64 || req.meta_id == ED_META_INVALID {
+            let _ = marrow.port_io_reply_amount(0i64)
+            return false
+        }
+        let key: ItemKey = ItemKey.new(req.resource_hash, req.meta_id)
+        let r: ExtractOutcome = ed_port_extract(mut w, pos, req.slot_start, key, req.amount, req.simulate)
+        if !req.simulate && r.extracted > 0i64 && req.meta_id != 0u32 {
+            let _ = meta.mirror_to_host(req.meta_id)
+        }
+        let _ = marrow.port_io_reply_amount(r.extracted)
+        return !req.simulate && r.real_removed > 0i64
+    }
+    let _ = marrow.port_io_reply_amount(0i64)
+    false
+}

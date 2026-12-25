@@ -1,0 +1,182 @@
+namespace extendeddrawers
+
+// Declarative `MCNT` content registration harvested by `marrow fuse --compile`
+// via `pub fn register_content`. Registers all 7 blocks, 16 items (7 block items
+// + 9 standalone items), the `face` (`floor,wall,ceiling`) `MBSP` property,
+// `BlockSound` presets, `MBLX` extras, and the `extended_drawers:main` creative tab.
+
+/// Exact vanilla `MapColor.PODZOL` (`0x815631`).
+priv const MAP_COLOR_PODZOL: u32 = 0xFF81_5631u32
+/// Exact vanilla `MapColor.STONE` (`0x707070`).
+priv const MAP_COLOR_STONE: u32 = 0xFF70_7070u32
+/// Exact vanilla `MapColor.SAND` (`0xF7E9A3`).
+priv const MAP_COLOR_SAND: u32 = 0xFFF7_E9A3u32
+
+priv fn def_make_block(k: BlockKind) -> content.BlockDef {
+    let is_wood: bool = k == .SingleDrawer || k == .DoubleDrawer || k == .QuadDrawer || k == .Connector
+    let hardness: f32 = if is_wood { 2.0f32 } else { 3.0f32 }
+    let blast_res: f32 = if is_wood { 3.0f32 } else { 9.0f32 }
+    let tool: u16 = if is_wood { content.TOOL_AXE } else { content.TOOL_PICKAXE }
+    let map_color: u32 = match k {
+        .ShadowDrawer => MAP_COLOR_SAND,
+        .AccessPoint => MAP_COLOR_STONE,
+        .CompactingDrawer => MAP_COLOR_STONE,
+        _ => MAP_COLOR_PODZOL,
+    }
+    let flags: u32 = match k {
+        .SingleDrawer => content.BLK_OPAQUE | content.BLK_ATTACK_INTERACT | content.BLK_HAS_COMPARATOR,
+        .DoubleDrawer => content.BLK_OPAQUE | content.BLK_ATTACK_INTERACT | content.BLK_HAS_COMPARATOR,
+        .QuadDrawer => content.BLK_OPAQUE | content.BLK_ATTACK_INTERACT | content.BLK_HAS_COMPARATOR,
+        .CompactingDrawer => content.BLK_OPAQUE | content.BLK_ATTACK_INTERACT | content.BLK_HAS_COMPARATOR,
+        .ShadowDrawer => content.BLK_OPAQUE | content.BLK_ATTACK_INTERACT,
+        .AccessPoint => content.BLK_OPAQUE | content.BLK_HAS_COMPARATOR,
+        .Connector => content.BLK_OPAQUE | content.BLK_TICKLESS,
+    }
+    let state_bits: u16 = if block_is_drawer_item(k) { content.STATE_FACING } else { 0u16 }
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness,
+        blast_res,
+        light_level: 0u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: tool,
+        render_layer: content.RENDER_SOLID,
+        flags,
+        state_bits,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color,
+    }
+}
+
+priv fn def_make_item(category: u8, block_id: u32, flags: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        max_stack: 64u16,
+        durability: 0u32,
+        rarity: content.RARITY_COMMON,
+        category,
+        attack_dmg: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 1.0f32,
+        harvest_tier: 0u8,
+        enchantability: 0u16,
+        armor_slot: content.ARMOR_NONE,
+        armor_pts: 0.0f32,
+        toughness: 0.0f32,
+        knockback_res: 0.0f32,
+        energy_cap: 0u64,
+        nutrition: 0u16,
+        saturation: 0.0f32,
+        flags,
+        block_id,
+        model_id: 0u32,
+        tab_id: content.CREATIVE_TAB_UNASSIGNED,
+    }
+}
+
+/// Registers all 7 Extended Drawers blocks, 16 items, `face` `MBSP` property,
+/// `BlockSound` presets, `MBLX` extras, and the `extended_drawers:main` creative tab
+/// (linked strictly by `id_hash`).
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let face_spec: content.StatePropSpec = content.StatePropSpec {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        values_off: 0u32,
+        values_len: 0u32,
+        kind: content.PROP_ENUM,
+        bit_width: 2u8,
+        value_count: 3u16,
+        min_val: 0i16,
+        default_val: ATTACH_WALL.to_u16(),
+    }
+    pack.add_state_prop(ED_NS, ED_PROP_FACE, "floor,wall,ceiling", face_spec)
+    let h_face: u64 = content.id_hash(ED_NS, ED_PROP_FACE)
+
+    let tab_def: content.CreativeTabDef = content.CreativeTabDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        title_off: 0u32,
+        title_len: 0u32,
+        icon_item_id: content.CREATIVE_TAB_ICON_NONE,
+        sort_order: 0u16,
+        flags: 0u16,
+    }
+    pack.add_creative_tab_with_icon(
+        ED_NS,
+        ED_TAB_PATH,
+        ED_TAB_TITLE_KEY,
+        tab_def,
+        ED_NS,
+        ED_TAB_ICON_PATH,
+    )
+
+    // 1. Register all 7 blocks and matching block items in exact upstream tab order.
+    let i: u32 = 0u32
+    while i < ED_BLOCK_COUNT {
+        let k: BlockKind = block_kind_at(i)
+        let path: str = block_path(k)
+        pack.add_block(ED_NS, path, def_make_block(k))
+
+        let is_wood: bool = k == .SingleDrawer || k == .DoubleDrawer || k == .QuadDrawer || k == .Connector
+        let snd: content.BlockSound = if is_wood { content.BlockSound.Wood } else { content.BlockSound.Stone }
+        let _ = pack.set_block_sound(ED_NS, path, snd)
+
+        if block_is_drawer_item(k) {
+            let _ = pack.set_block_state_props(ED_NS, path, [h_face])
+        }
+
+        let ex: content.BlockExtras = content.block_extras_default()
+        if is_wood {
+            ex.flags = ex.flags | content.MBLX_IGNITED_BY_LAVA
+        }
+        // Drawer blocks are EntityBlocks upstream, so pistons cannot push them.
+        if block_is_drawer_item(k) {
+            ex.push_reaction = content.PUSH_IMMOVEABLE
+        }
+        if ex.flags != 0u32 || ex.push_reaction != content.PUSH_DEFAULT {
+            let _ = pack.set_block_extras(ED_NS, path, ex)
+        }
+
+        let iflags: u32 = if block_is_drawer_item(k) { content.ITEM_NO_CONTAINER_NEST } else { 0u32 }
+        let idef: content.ItemDef = def_make_item(content.ITEM_BLOCK_ITEM, i + 1u32, iflags)
+        pack.add_item_in_tab(ED_NS, path, idef, ED_NS, ED_TAB_PATH)
+        i += 1u32
+    }
+
+    // 2. Register all 9 standalone items in exact upstream tab order.
+    let j: u32 = 0u32
+    while j < ED_ITEM_COUNT {
+        let ik: ItemKind = item_kind_at(j)
+        let path: str = item_path(ik)
+        let cat: u8 = match ik {
+            .T1Upgrade => content.ITEM_UPGRADE,
+            .T2Upgrade => content.ITEM_UPGRADE,
+            .T3Upgrade => content.ITEM_UPGRADE,
+            .T4Upgrade => content.ITEM_UPGRADE,
+            .CreativeUpgrade => content.ITEM_UPGRADE,
+            .UpgradeFrame => content.ITEM_PLAIN,
+            _ => content.ITEM_TOOL,
+        }
+        let iflags: u32 = match ik {
+            .UpgradeFrame => 0u32,
+            .Limiter => content.ITEM_USE_ON_HOOK | content.ITEM_CONSUME_USE_CLIENT,
+            _ => content.ITEM_USE_ON_HOOK,
+        }
+        pack.add_item_in_tab(ED_NS, path, def_make_item(cat, 0u32, iflags), ED_NS, ED_TAB_PATH)
+        j += 1u32
+    }
+}
+
+/// Builds and returns the serialized `MCNT` content pack bytes for unit tests.
+pub fn build_content_defs() -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    content.ContentPackBuilder.finish(move b)
+}

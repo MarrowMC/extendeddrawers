@@ -1,0 +1,917 @@
+namespace extendeddrawers
+
+// Native Minecraft-style `marrow.Ui` screens (0px radius, integer-pixel snapping,
+// 9-slice stone bevels, recessed inset wells, chunky buttons/checkboxes/sliders):
+// 1. `EditLimiterScreen` (`128x64` classic `#C6C6C6` light stone panel, exact upstream layout)
+// 2. `ConfigScreen` (all 31 options across `Storage`, `Misc`, and `Client` tabs,
+//    collapsible `Upgrade multipliers` / `Layout` / `Icons` groups, description pane,
+//    live 3-drawer layout preview, and live icon preview).
+
+/// Local/server screen ID for `EditLimiterScreen`.
+pub const ED_SCREEN_LIMITER: u16 = 0x4501u16
+/// Local screen ID for `ConfigScreen`.
+pub const ED_SCREEN_CONFIG: u16 = 0x4502u16
+
+/// Active session-only UI screen kind (never persisted to disk).
+@derive(Copy, Eq)
+pub enum EdScreenKind {
+    /// No Extended Drawers screen is open.
+    None
+    /// `EditLimiterScreen` (opened by using a `Capacity Limiter`).
+    Limiter
+    /// `ConfigScreen` (opened by `OPEN_CONFIG` or `/extended_drawers config`).
+    Config
+}
+
+/// Active tab inside `ConfigScreen`.
+@derive(Copy, Eq)
+pub enum ConfigTab {
+    /// `Storage` (8 options).
+    Storage
+    /// `Misc` (8 options).
+    Misc
+    /// `Client` (15 options: 5 base + 6 layout + 4 icons).
+    Client
+}
+
+/// Editable string buffers and draft values for `ConfigScreen`.
+pub struct ConfigDraft {
+    /// Draft `EdConfig` holding booleans, enums, and floats.
+    pub cfg: EdConfig
+    /// Active category tab.
+    pub tab: ConfigTab
+    /// Currently hovered/selected option key (`0..=30`).
+    pub selected_opt: u8
+    /// Whether `Upgrade multipliers` group is expanded.
+    pub expand_upgrades: bool
+    /// Whether `Layout` group is expanded.
+    pub expand_layout: bool
+    /// Whether `Icons` group is expanded.
+    pub expand_icons: bool
+    /// Text buffer for `drawerCapacity`.
+    pub s_drawer_cap: str
+    /// Text buffer for `compactingCapacity`.
+    pub s_comp_cap: str
+    /// Text buffers for `t1..t4` multipliers.
+    pub s_t1: str
+    /// Text buffer for `t2` multiplier.
+    pub s_t2: str
+    /// Text buffer for `t3` multiplier.
+    pub s_t3: str
+    /// Text buffer for `t4` multiplier.
+    pub s_t4: str
+    /// Text buffer for `insertAllTime`.
+    pub s_insert_time: str
+    /// Text buffer for `itemRenderDistance`.
+    pub s_item_dist: str
+    /// Text buffer for `iconRenderDistance`.
+    pub s_icon_dist: str
+    /// Text buffer for `textRenderDistance`.
+    pub s_text_dist: str
+    /// Text buffer for `lockedIcon`.
+    pub s_locked_icon: str
+    /// Text buffer for `voidingIcon`.
+    pub s_voiding_icon: str
+    /// Text buffer for `hiddenIcon`.
+    pub s_hidden_icon: str
+    /// Text buffer for `dupingIcon`.
+    pub s_duping_icon: str
+}
+
+/// Builds a `ConfigDraft` initialized from `cfg`.
+pub fn ConfigDraft.from_cfg(cfg: EdConfig) -> ConfigDraft {
+    ConfigDraft {
+        s_drawer_cap: "${cfg.drawer_capacity}",
+        s_comp_cap: "${cfg.compacting_capacity}",
+        s_t1: "${cfg.t1_multiplier}",
+        s_t2: "${cfg.t2_multiplier}",
+        s_t3: "${cfg.t3_multiplier}",
+        s_t4: "${cfg.t4_multiplier}",
+        s_insert_time: "${cfg.insert_all_time}",
+        s_item_dist: "${cfg.item_render_distance}",
+        s_icon_dist: "${cfg.icon_render_distance}",
+        s_text_dist: "${cfg.text_render_distance}",
+        s_locked_icon: cfg.locked_icon.clone(),
+        s_voiding_icon: cfg.voiding_icon.clone(),
+        s_hidden_icon: cfg.hidden_icon.clone(),
+        s_duping_icon: cfg.duping_icon.clone(),
+        cfg: EdConfig.clone_of(cfg),
+        tab: .Storage,
+        selected_opt: 0u8,
+        expand_upgrades: true,
+        expand_layout: true,
+        expand_icons: false,
+    }
+}
+
+priv fn parse_range_i64(s: str, lo: i64, hi: i64) -> Option<i64> {
+    let t: str = s.trim()
+    if t.is_empty() || t.len() > 20u64 { return .None }
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i += 1u64
+    }
+    let v: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match v {
+        .Some(n) => if n >= lo && n <= hi { .Some(n) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Validates all text fields in `d` and returns the finalized `EdConfig`, or `.None` if any is invalid.
+pub fn ConfigDraft.try_build(d: ConfigDraft) -> Option<EdConfig> {
+    let .Some(dc) = parse_range_i64(d.s_drawer_cap, 1i64, ED_I64_MAX) else { return .None }
+    let .Some(cc) = parse_range_i64(d.s_comp_cap, 1i64, ED_I64_MAX) else { return .None }
+    let .Some(t1) = parse_range_i64(d.s_t1, 1i64, ED_I32_MAX) else { return .None }
+    let .Some(t2) = parse_range_i64(d.s_t2, 1i64, ED_I32_MAX) else { return .None }
+    let .Some(t3) = parse_range_i64(d.s_t3, 1i64, ED_I32_MAX) else { return .None }
+    let .Some(t4) = parse_range_i64(d.s_t4, 1i64, ED_I32_MAX) else { return .None }
+    let .Some(it) = parse_range_i64(d.s_insert_time, 1i64, 20i64) else { return .None }
+    let .Some(idist) = parse_range_i64(d.s_item_dist, 16i64, 256i64) else { return .None }
+    let .Some(cdist) = parse_range_i64(d.s_icon_dist, 16i64, 256i64) else { return .None }
+    let .Some(tdist) = parse_range_i64(d.s_text_dist, 16i64, 256i64) else { return .None }
+    if !is_valid_identifier(d.s_locked_icon.trim()) { return .None }
+    if !is_valid_identifier(d.s_voiding_icon.trim()) { return .None }
+    if !is_valid_identifier(d.s_hidden_icon.trim()) { return .None }
+    if !is_valid_identifier(d.s_duping_icon.trim()) { return .None }
+    let out: EdConfig = EdConfig.clone_of(d.cfg)
+    out.drawer_capacity = dc
+    out.compacting_capacity = cc
+    out.t1_multiplier = t1.to_i32()
+    out.t2_multiplier = t2.to_i32()
+    out.t3_multiplier = t3.to_i32()
+    out.t4_multiplier = t4.to_i32()
+    out.insert_all_time = it.to_i32()
+    out.item_render_distance = idist.to_i32()
+    out.icon_render_distance = cdist.to_i32()
+    out.text_render_distance = tdist.to_i32()
+    out.locked_icon = normalize_identifier(d.s_locked_icon)
+    out.voiding_icon = normalize_identifier(d.s_voiding_icon)
+    out.hidden_icon = normalize_identifier(d.s_hidden_icon)
+    out.duping_icon = normalize_identifier(d.s_duping_icon)
+    .Some(out)
+}
+
+/// Session-only client UI state (cleared on `on_world_load` and `on_shutdown`).
+pub struct EdUiState {
+    /// Currently active screen.
+    pub kind: EdScreenKind
+    /// True once `Ui.gui_screen_open()` was seen for this screen.
+    pub saw_host_open: bool
+    /// Remaining grace ticks before treating `!gui_screen_open()` as closed.
+    pub grace_ticks: u8
+    /// True when a text input was focused on the previous frame (for two-step Escape).
+    pub any_text_focused: bool
+    /// True if `EditLimiterScreen` should request focus on its next frame.
+    pub limiter_need_focus: bool
+    /// Pending client-side open for `EditLimiterScreen` (set by server/S2C).
+    pub pending_limiter: bool
+    /// Pending client-side open for `ConfigScreen` (set by `/extended_drawers config` / S2C).
+    pub pending_config: bool
+    /// Player ID who owns the active `EditLimiterScreen` (for local fallback).
+    pub limiter_player_id: u32
+    /// Target hotbar slot (`0..=8`) or offhand (`40`).
+    pub limiter_slot: u8
+    /// Title shown in `EditLimiterScreen`.
+    pub limiter_title: str
+    /// Current text inside `EditLimiterScreen`'s input box.
+    pub limiter_text: str
+    /// True when `ConfigScreen` was opened while inside a world (enables live item preview).
+    pub config_in_world: bool
+    /// Editable draft for `ConfigScreen`.
+    pub draft: ConfigDraft
+}
+
+/// Creates a closed `EdUiState`.
+pub fn EdUiState.closed(cfg: EdConfig) -> EdUiState {
+    EdUiState {
+        kind: .None,
+        saw_host_open: false,
+        grace_ticks: 0u8,
+        any_text_focused: false,
+        limiter_need_focus: false,
+        pending_limiter: false,
+        pending_config: false,
+        limiter_player_id: 0u32,
+        limiter_slot: 0u8,
+        limiter_title: "Capacity Limiter".clone(),
+        limiter_text: "".clone(),
+        config_in_world: true,
+        draft: ConfigDraft.from_cfg(cfg),
+    }
+}
+
+/// Resets `EdUiState` to closed (no ghost screens).
+pub fn EdUiState.reset(mut ui: EdUiState) {
+    ui.kind = .None
+    ui.saw_host_open = false
+    ui.grace_ticks = 0u8
+    ui.any_text_focused = false
+    ui.limiter_need_focus = false
+    ui.pending_limiter = false
+    ui.pending_config = false
+    ui.limiter_text = "".clone()
+}
+
+/// Action returned by `render_ed_screen` for `hooks.blood` to execute.
+pub enum EdUiAction {
+    /// Nothing to do.
+    None
+    /// Close the active local screen without saving/sending.
+    CloseOnly
+    /// Send `SetLimiterLimitPayload` (`limit > 0` or `-1` to clear) and close.
+    SubmitLimiter { pub slot: u8, pub limit: i64 }
+    /// Save the validated `EdConfig` and close `ConfigScreen`.
+    SaveConfig { pub cfg: EdConfig }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap(v: f32) -> f32 {
+    if !v.is_finite() { return 0.0f32 }
+    v.to_i32().to_f32()
+}
+
+priv fn ui_fill(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(r, marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT,
+        rgba0: rgba,
+        rgba1: rgba,
+        radius_px: 0u8,
+        border_half_px: 0u8,
+        uv: (0u16, 0u16, 0u16, 0u16),
+        aux: (0u8, 0u8, 0u8, 0u8),
+        flags: 0u8,
+    })
+}
+
+priv fn ui_well_light(r: marrow.Rect, bg: u32) needs { marrow.Ui } {
+    // Classic Minecraft recessed inset well: #373737 top-left, #FFFFFF bottom-right.
+    ui_fill(r, bg)
+    ui_fill(marrow.rect(r.x, r.y, r.w, 1.0f32), 0x3737_37FFu32)
+    ui_fill(marrow.rect(r.x, r.y, 1.0f32, r.h), 0x3737_37FFu32)
+    ui_fill(marrow.rect(r.x, r.y + r.h - 1.0f32, r.w, 1.0f32), 0xFFFF_FFFFu32)
+    ui_fill(marrow.rect(r.x + r.w - 1.0f32, r.y, 1.0f32, r.h), 0xFFFF_FFFFu32)
+}
+
+priv fn ui_well_dark(r: marrow.Rect, bg: u32) needs { marrow.Ui } {
+    ui_fill(r, bg)
+    ui_fill(marrow.rect(r.x, r.y, r.w, 1.0f32), 0x0909_09FFu32)
+    ui_fill(marrow.rect(r.x, r.y, 1.0f32, r.h), 0x0909_09FFu32)
+    ui_fill(marrow.rect(r.x, r.y + r.h - 1.0f32, r.w, 1.0f32), 0x3E3E_3EFFu32)
+    ui_fill(marrow.rect(r.x + r.w - 1.0f32, r.y, 1.0f32, r.h), 0x3E3E_3EFFu32)
+}
+
+priv fn ui_button(id: str, label: str, r: marrow.Rect, enabled: bool) -> bool needs { marrow.Ui } {
+    let it: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, false, enabled, r)
+    let spr: u32 = if !enabled {
+        theme.SPR_BTN_DISABLED
+    } else if it.hovered {
+        theme.SPR_BTN_HOVER
+    } else {
+        theme.SPR_BTN_IDLE
+    }
+    marrow.Ui.nine_slice(spr, r, 1.0f32, false, 0xFFFF_FFFFu32)
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, 1.0f32, 0u8)
+    let lh: f32 = marrow.Ui.line_height(0u8, 1.0f32)
+    let tx: f32 = snap(r.x + (r.w - tw) * 0.5f32)
+    let ty: f32 = snap(r.y + (r.h - lh) * 0.5f32)
+    let ink: u32 = if !enabled { 0xA0A0_A0FFu32 } else if it.hovered { 0xFFFF_A0FFu32 } else { 0xFFFF_FFFFu32 }
+    marrow.Ui.glyph_run("", label, tx, ty, 0u8, 1.0f32, ink, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+    enabled && it.clicked
+}
+
+priv fn ui_button_small(id: str, label: str, r: marrow.Rect, enabled: bool, active_tint: bool) -> bool needs { marrow.Ui } {
+    let it: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Button, label, 0.0f32, active_tint, enabled, r)
+    let spr: u32 = if !enabled {
+        theme.SPR_BTN_DISABLED
+    } else if it.hovered || active_tint {
+        theme.SPR_BTN_HOVER
+    } else {
+        theme.SPR_BTN_IDLE
+    }
+    marrow.Ui.nine_slice(spr, r, 1.0f32, false, 0xFFFF_FFFFu32)
+    let sc: f32 = if marrow.Ui.measure_text(label, 0u8, 1.0f32, 0u8) + 6.0f32 > r.w { 0.75f32 } else { 1.0f32 }
+    let tw: f32 = marrow.Ui.measure_text(label, 0u8, sc, 0u8)
+    let lh: f32 = marrow.Ui.line_height(0u8, sc)
+    let tx: f32 = snap(r.x + (r.w - tw) * 0.5f32)
+    let ty: f32 = snap(r.y + (r.h - lh) * 0.5f32)
+    let ink: u32 = if !enabled { 0xA0A0_A0FFu32 } else if active_tint || it.hovered { 0xFFFF_A0FFu32 } else { 0xFFFF_FFFFu32 }
+    marrow.Ui.glyph_run("", label, tx, ty, 0u8, sc, ink, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+    enabled && it.clicked
+}
+
+priv fn ui_checkbox(id: str, label: str, checked: bool, r: marrow.Rect) -> bool needs { marrow.Ui } {
+    let it: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Toggle, label, if checked { 1.0f32 } else { 0.0f32 }, checked, true, r)
+    let spr: u32 = if checked { theme.SPR_CHECK_ON } else { theme.SPR_CHECK_OFF }
+    let tint: u32 = if it.hovered { 0xFFFF_C8FFu32 } else { 0xFFFF_FFFFu32 }
+    marrow.Ui.nine_slice(spr, r, 1.0f32, false, tint)
+    if it.clicked { !checked } else { checked }
+}
+
+priv fn ui_slider(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, r: marrow.Rect) -> f32 needs { marrow.Ui } {
+    let (nv, it): (f32, marrow.Interaction) = marrow.Ui.drag_axis(id, label, val, lo, hi, step, false, r)
+    marrow.Ui.nine_slice(theme.SPR_BTN_DISABLED, r, 1.0f32, false, 0xFFFF_FFFFu32)
+    let span: f32 = if hi > lo { hi - lo } else { 1.0f32 }
+    let frac_raw: f32 = (nv - lo) / span
+    let frac: f32 = if frac_raw < 0.0f32 { 0.0f32 } else if frac_raw > 1.0f32 { 1.0f32 } else { frac_raw }
+    let knob_w: f32 = 8.0f32
+    let kx: f32 = snap(r.x + (r.w - knob_w) * frac)
+    let kspr: u32 = if it.hovered || it.held { theme.SPR_BTN_HOVER } else { theme.SPR_BTN_IDLE }
+    marrow.Ui.nine_slice(kspr, marrow.rect(kx, r.y, knob_w, r.h), 1.0f32, false, 0xFFFF_FFFFu32)
+    let txt: str = format_float_short(nv)
+    let tw: f32 = marrow.Ui.measure_text(txt, 0u8, 0.75f32, 0u8)
+    let lh: f32 = marrow.Ui.line_height(0u8, 0.75f32)
+    marrow.Ui.glyph_run("", txt, snap(r.x + (r.w - tw) * 0.5f32), snap(r.y + (r.h - lh) * 0.5f32), 0u8, 0.75f32, 0xFFFF_FFFFu32, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+    nv
+}
+
+priv fn ui_validated_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: marrow.Rect, valid: bool, mut any_focused: bool) -> (str, bool) needs { marrow.Ui } {
+    if !valid && !val.is_empty() {
+        let sp: marrow.TextStyleSpan = marrow.TextStyleSpan {
+            start: 0u32,
+            end: val.len().to_u32(),
+            rgba: 0xFF55_55FFu32,
+            flags: 0u8,
+        }
+        marrow.Ui.text_edit_set_spans(id, [sp])
+    } else {
+        marrow.Ui.text_edit_set_spans(id, [])
+    }
+    let res: marrow.InputResult = marrow.Ui.text_edit(id, val, placeholder, max_bytes, r, marrow.EDIT_FLAG_NO_HISTORY)
+    if res.focused { any_focused = true }
+    (res.value, res.submitted)
+}
+
+priv fn ui_item_icon(id: str, item_id: str, r: marrow.Rect) needs { marrow.Ui } {
+    if item_id.is_empty() || r.w < 2.0f32 || r.h < 2.0f32 { return }
+    let iv: marrow.ItemView = marrow.item_view_empty()
+    iv.id = item_id.clone()
+    iv.count = 1u32
+    iv.key = content.id_hash_full(item_id)
+    marrow.Ui.item(id, iv, r)
+}
+
+priv fn ui_draw_wrapped(text: str, x: f32, y: f32, max_w: f32, scale: f32, rgba: u32) -> f32 needs { marrow.Ui } {
+    let lh: f32 = snap(marrow.Ui.line_height(0u8, scale) + 2.0f32)
+    let cy: f32 = y
+    let paras: Vec<str> = text.split("\n")
+    let pi: u64 = 0u64
+    while pi < paras.len() {
+        let para: str = paras[pi].trim()
+        pi += 1u64
+        if para.is_empty() { cy += lh * 0.5f32; continue }
+        let words: Vec<str> = para.split(" ")
+        let cur: str = "".clone()
+        let wi: u64 = 0u64
+        while wi < words.len() {
+            let w: str = words[wi]
+            wi += 1u64
+            if w.is_empty() { continue }
+            if cur.is_empty() {
+                cur = w.clone()
+            } else {
+                let cand: str = "${cur} ${w}"
+                if marrow.Ui.measure_text(cand, 0u8, scale, 0u8) <= max_w {
+                    cur = move cand
+                } else {
+                    marrow.Ui.glyph_run("", cur, x, cy, 0u8, scale, rgba, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+                    cy += lh
+                    cur = w.clone()
+                }
+            }
+        }
+        if !cur.is_empty() {
+            marrow.Ui.glyph_run("", cur, x, cy, 0u8, scale, rgba, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+            cy += lh
+        }
+    }
+    cy
+}
+
+priv fn render_limiter_screen(mut ui: EdUiState) -> EdUiAction needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    marrow.Ui.capture_mouse()
+    ui_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x0000_0088u32)
+
+    let cx: f32 = snap(vw * 0.5f32)
+    let cy: f32 = snap(vh * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(cx - 64.0f32, cy - 32.0f32, 128.0f32, 64.0f32)
+    marrow.Ui.r#region("ed.limiter.panel", panel, true)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_LIGHT, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+
+    // Title in flat #404040 ink on light stone (matches upstream EditLimiterScreen).
+    let title: str = if ui.limiter_title.is_empty() { "Capacity Limiter".clone() } else { ui.limiter_title.clone() }
+    marrow.Ui.glyph_run("ed.limiter.title", title, cx - 58.0f32, cy - 26.0f32, 0u8, 1.0f32, 0x4040_40FFu32, 0u8)
+
+    let edit_id: str = "ed.limiter.input".clone()
+    if ui.limiter_need_focus {
+        marrow.Ui.set_focus(prim.id_hash_full(edit_id))
+        marrow.Ui.text_edit_set_cursor(edit_id, ui.limiter_text.len().to_u32())
+        ui.limiter_need_focus = false
+    }
+    let edit_r: marrow.Rect = marrow.rect(cx - 58.0f32, cy - 16.0f32, 116.0f32, 20.0f32)
+    let valid_before: bool = parse_limiter_text(ui.limiter_text).is_some()
+    let focused: bool = false
+    let (new_val, submitted): (str, bool) = ui_validated_edit(edit_id, ui.limiter_text, "", 20u32, edit_r, valid_before, mut focused)
+    ui.limiter_text = move new_val
+    ui.any_text_focused = focused
+
+    let parsed: Option<i64> = parse_limiter_text(ui.limiter_text)
+    let valid: bool = parsed.is_some()
+
+    let done_clicked: bool = ui_button("ed.limiter.done", "Done", marrow.rect(cx - 58.0f32, cy + 6.0f32, 38.0f32, 20.0f32), valid)
+    let clear_clicked: bool = ui_button("ed.limiter.clear", "Clear", marrow.rect(cx - 19.0f32, cy + 6.0f32, 38.0f32, 20.0f32), true)
+    let cancel_clicked: bool = ui_button("ed.limiter.cancel", "Cancel", marrow.rect(cx + 20.0f32, cy + 6.0f32, 38.0f32, 20.0f32), true)
+
+    if done_clicked || (submitted && valid) {
+        if parsed is .Some(lim) {
+            return .SubmitLimiter { slot: ui.limiter_slot, limit: lim }
+        }
+    }
+    if clear_clicked || (submitted && ui.limiter_text.trim().is_empty()) {
+        return .SubmitLimiter { slot: ui.limiter_slot, limit: -1i64 }
+    }
+    if cancel_clicked {
+        return .CloseOnly
+    }
+    .None
+}
+
+priv fn opt_meta(opt: u8, d: ConfigDraft) -> (str, str, str) {
+    match opt {
+        0u8 => ("Drawer capacity".clone(), "Base capacity of standard drawers in items. Modified by upgrades and other options.".clone(), "".clone()),
+        1u8 => ("Compacting capacity".clone(), "Base capacity of compacting drawers, measured in the most compressed tier.".clone(), "".clone()),
+        2u8 => ("Stack size affects cap".clone(), "Scale drawer capacity by the stored item's stack size so drawers hold the same number of stacks. Compacting drawers check the smallest tier.".clone(), "".clone()),
+        3u8 => ("Slot count affects cap".clone(), "Divide each standard drawer slot's capacity by the number of slots in the block.".clone(), "".clone()),
+        4u8 => ("Upgrade I multiplier".clone(), "Capacity multiplier applied by Drawer Upgrade I (min 1).".clone(), "".clone()),
+        5u8 => ("Upgrade II multiplier".clone(), "Capacity multiplier applied by Drawer Upgrade II (min 1).".clone(), "".clone()),
+        6u8 => ("Upgrade III multiplier".clone(), "Capacity multiplier applied by Drawer Upgrade III (min 1).".clone(), "".clone()),
+        7u8 => ("Upgrade IV multiplier".clone(), "Capacity multiplier applied by Drawer Upgrade IV (min 1).".clone(), "".clone()),
+        8u8 => ("Insert all window".clone(), "Max ticks between two right-clicks to insert all matching items (1 to 20).".clone(), "".clone()),
+        9u8 => {
+            let extra: str = match d.cfg.front_breaking {
+                .Break => "Break: Instant break as normal.",
+                .Mine => "Mine: Tap extracts; breaking works like survival.",
+                .NoBreak => "No break: Cannot be broken in creative.",
+            }.clone()
+            ("Front breaking".clone(), "Creative breaking behavior on the front face.\n${extra}", "".clone())
+        }
+        10u8 => {
+            let extra: str = match d.cfg.side_breaking {
+                .Break => "Break: Instant break as normal.",
+                .Mine => "Mine: Breaking works like survival.",
+                .NoBreak => "No break: Cannot be broken in creative.",
+            }.clone()
+            ("Side breaking".clone(), "Creative breaking behavior on side, back, top, and bottom faces.\n${extra}", "".clone())
+        }
+        11u8 => {
+            let extra: str = match d.cfg.caching_mode {
+                .None => "None: Rebuilt on every lookup.",
+                .Simple => "Simple: Rebuilt when network structure changes (default).",
+                .Smart => "Smart: Updated incrementally on structure changes.",
+            }.clone()
+            ("Caching mode".clone(), "Controls how drawer networks cache their storage list.\n${extra}", "".clone())
+        }
+        12u8 => ("Prevent overflow".clone(), "Block upgrade or limiter changes when stored items exceed the new capacity. When off, excess items are ejected.".clone(), "".clone()),
+        13u8 => ("Allow recursion".clone(), "Allow placing filled drawers and shulker boxes inside drawers.".clone(), "Warning: Deeply nested storage can cause oversized chunk or player data.".clone()),
+        14u8 => ("Drop drawer contents".clone(), "Drop stored items when a drawer is broken instead of keeping them inside the dropped drawer item.".clone(), "Warning: Breaking full drawers can spawn many item entities.".clone()),
+        15u8 => ("Drop in creative".clone(), "Drop non-empty drawers as items when broken in creative mode.".clone(), "".clone()),
+        16u8 => ("Item render distance".clone(), "Render distance of drawer item icons in blocks (16 to 256).".clone(), "".clone()),
+        17u8 => ("Icon render distance".clone(), "Render distance of lock, modifier, upgrade, and limiter icons in blocks (16 to 256).".clone(), "".clone()),
+        18u8 => ("Text render distance".clone(), "Render distance of drawer item count labels in blocks (16 to 256).".clone(), "".clone()),
+        19u8 => ("Display empty count".clone(), "Display 0 on empty drawer slots.".clone(), "".clone()),
+        20u8 => ("Indicate full drawers".clone(), "Color the item count yellow when a drawer slot reaches capacity.".clone(), "".clone()),
+        21u8 => ("Small item scale".clone(), "Scale of rendered items on small slots (double, quad, compacting).".clone(), "".clone()),
+        22u8 => ("Large item scale".clone(), "Scale of rendered items on large slots (single, shadow).".clone(), "".clone()),
+        23u8 => ("Small text scale".clone(), "Scale of count text on small slots.".clone(), "".clone()),
+        24u8 => ("Large text scale".clone(), "Scale of count text on large slots.".clone(), "".clone()),
+        25u8 => ("Small text offset".clone(), "Offset from the bottom of the slot for count text on small slots.".clone(), "".clone()),
+        26u8 => ("Large text offset".clone(), "Offset from the bottom of the slot for count text on large slots.".clone(), "".clone()),
+        27u8 => ("Locked mode icon".clone(), "Sprite ID shown on locked drawers. Toggle behavior uses #extended_drawers:toggle/lock.".clone(), "".clone()),
+        28u8 => ("Voiding mode icon".clone(), "Sprite ID shown on voiding drawers. Toggle behavior uses #extended_drawers:toggle/voiding.".clone(), "".clone()),
+        29u8 => ("Hidden mode icon".clone(), "Sprite ID for hidden mode. Toggle behavior uses #extended_drawers:toggle/hidden.".clone(), "".clone()),
+        _ => ("Duping mode icon".clone(), "Sprite ID shown on duping drawers. Toggle behavior uses #extended_drawers:toggle/duping.".clone(), "".clone()),
+    }
+}
+
+priv fn reset_one_opt(mut d: ConfigDraft, opt: u8) {
+    let def: EdConfig = EdConfig.defaults()
+    match opt {
+        0u8 => { d.s_drawer_cap = "${def.drawer_capacity}" },
+        1u8 => { d.s_comp_cap = "${def.compacting_capacity}" },
+        2u8 => { d.cfg.stack_size_affects_capacity = def.stack_size_affects_capacity },
+        3u8 => { d.cfg.slot_count_affects_capacity = def.slot_count_affects_capacity },
+        4u8 => { d.s_t1 = "${def.t1_multiplier}" },
+        5u8 => { d.s_t2 = "${def.t2_multiplier}" },
+        6u8 => { d.s_t3 = "${def.t3_multiplier}" },
+        7u8 => { d.s_t4 = "${def.t4_multiplier}" },
+        8u8 => { d.s_insert_time = "${def.insert_all_time}" },
+        9u8 => { d.cfg.front_breaking = def.front_breaking },
+        10u8 => { d.cfg.side_breaking = def.side_breaking },
+        11u8 => { d.cfg.caching_mode = def.caching_mode },
+        12u8 => { d.cfg.block_upgrade_removals_with_overflow = def.block_upgrade_removals_with_overflow },
+        13u8 => { d.cfg.allow_recursion = def.allow_recursion },
+        14u8 => { d.cfg.drawers_drop_contents_on_break = def.drawers_drop_contents_on_break },
+        15u8 => { d.cfg.drop_drawers_in_creative = def.drop_drawers_in_creative },
+        16u8 => { d.s_item_dist = "${def.item_render_distance}" },
+        17u8 => { d.s_icon_dist = "${def.icon_render_distance}" },
+        18u8 => { d.s_text_dist = "${def.text_render_distance}" },
+        19u8 => { d.cfg.display_empty_count = def.display_empty_count },
+        20u8 => { d.cfg.indicate_full_drawers = def.indicate_full_drawers },
+        21u8 => { d.cfg.small_item_scale = def.small_item_scale },
+        22u8 => { d.cfg.large_item_scale = def.large_item_scale },
+        23u8 => { d.cfg.small_text_scale = def.small_text_scale },
+        24u8 => { d.cfg.large_text_scale = def.large_text_scale },
+        25u8 => { d.cfg.small_text_offset = def.small_text_offset },
+        26u8 => { d.cfg.large_text_offset = def.large_text_offset },
+        27u8 => { d.s_locked_icon = def.locked_icon.clone() },
+        28u8 => { d.s_voiding_icon = def.voiding_icon.clone() },
+        29u8 => { d.s_hidden_icon = def.hidden_icon.clone() },
+        _ => { d.s_duping_icon = def.duping_icon.clone() },
+    }
+}
+
+priv fn draw_preview_slot(
+    id: str,
+    bx: f32,
+    by: f32,
+    bsz: f32,
+    cx_n: f32,
+    cy_n: f32,
+    small: bool,
+    item_id: str,
+    count_txt: str,
+    full: bool,
+    cfg: EdConfig,
+) needs { marrow.Ui } {
+    let sc_x: f32 = bx + (0.5f32 + cx_n) * bsz
+    let sc_y: f32 = by + (0.5f32 - cy_n) * bsz
+    let isz: f32 = snap(cfg.item_scale(small) * 0.75f32 * bsz)
+    if isz >= 4.0f32 {
+        ui_item_icon(id, item_id, marrow.rect(snap(sc_x - isz * 0.5f32), snap(sc_y - isz * 0.5f32), isz, isz))
+    }
+    let ts: f32 = cfg.text_scale(small)
+    let fsc: f32 = ts * 0.02f32 * bsz
+    if fsc >= 0.25f32 {
+        let half_h: f32 = if small { 0.25f32 } else { 0.5f32 }
+        let ty_n: f32 = cy_n - half_h + ts * cfg.text_offset(small) * 0.25f32
+        let py: f32 = snap(by + (0.5f32 - ty_n) * bsz)
+        let tw: f32 = marrow.Ui.measure_text(count_txt, 0u8, fsc, 0u8)
+        let col: u32 = if full && cfg.indicate_full_drawers { 0xFFFF_00FFu32 } else { 0xFFFF_FFFFu32 }
+        marrow.Ui.glyph_run("", count_txt, snap(sc_x - tw * 0.5f32), py, 0u8, fsc, col, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+    }
+}
+
+priv fn draw_layout_preview(x: f32, y: f32, w: f32, in_world: bool, cfg: EdConfig) -> f32 needs { marrow.Ui } {
+    if !in_world {
+        marrow.Ui.glyph_run("", "Preview not available", x + 4.0f32, y + 4.0f32, 0u8, 0.75f32, 0xFF55_55FFu32, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+        marrow.Ui.glyph_run("", "Enter a world to fix", x + 4.0f32, y + 14.0f32, 0u8, 0.75f32, 0xFFFF_55FFu32, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+        return 26.0f32
+    }
+    let gap: f32 = 2.0f32
+    let sz: f32 = snap((w - gap * 2.0f32) / 3.0f32)
+    if sz < 24.0f32 { return 0.0f32 }
+    let x0: f32 = x
+    let x1: f32 = x + sz + gap
+    let x2: f32 = x + (sz + gap) * 2.0f32
+    // Wooden/stone pixel-beveled drawer face backdrops (matches single, quad, compacting).
+    ui_fill(marrow.rect(x0, y, sz, sz), 0x4E37_22FFu32)
+    ui_fill(marrow.rect(x0 + 2.0f32, y + 2.0f32, sz - 4.0f32, sz - 4.0f32), 0x7E5B_38FFu32)
+    ui_fill(marrow.rect(x1, y, sz, sz), 0x4E37_22FFu32)
+    ui_fill(marrow.rect(x1 + 2.0f32, y + 2.0f32, sz - 4.0f32, sz - 4.0f32), 0x7E5B_38FFu32)
+    ui_fill(marrow.rect(snap(x1 + sz * 0.5f32) - 1.0f32, y + 2.0f32, 2.0f32, sz - 4.0f32), 0x4E37_22FFu32)
+    ui_fill(marrow.rect(x1 + 2.0f32, snap(y + sz * 0.5f32) - 1.0f32, sz - 4.0f32, 2.0f32), 0x4E37_22FFu32)
+    ui_fill(marrow.rect(x2, y, sz, sz), 0x4A4A_4AFFu32)
+    ui_fill(marrow.rect(x2 + 2.0f32, y + 2.0f32, sz - 4.0f32, sz - 4.0f32), 0x7A7A_7AFFu32)
+    ui_fill(marrow.rect(x2 + 2.0f32, snap(y + sz * 0.5f32) - 1.0f32, sz - 4.0f32, 2.0f32), 0x4A4A_4AFFu32)
+    ui_fill(marrow.rect(snap(x2 + sz * 0.5f32) - 1.0f32, snap(y + sz * 0.5f32), 2.0f32, sz * 0.5f32 - 2.0f32), 0x4A4A_4AFFu32)
+
+    marrow.Ui.push_clip(marrow.rect(x, y, w, sz))
+    draw_preview_slot("ed.pv.s0", x0, y, sz, 0.0f32, 0.0f32, false, "minecraft:cobblestone", "1024", true, cfg)
+    draw_preview_slot("ed.pv.q0", x1, y, sz, -0.25f32, 0.25f32, true, "minecraft:redstone", "16", false, cfg)
+    draw_preview_slot("ed.pv.q1", x1, y, sz, 0.25f32, 0.25f32, true, "minecraft:gunpowder", "32", false, cfg)
+    draw_preview_slot("ed.pv.q2", x1, y, sz, -0.25f32, -0.25f32, true, "minecraft:sugar", "64", false, cfg)
+    draw_preview_slot("ed.pv.q3", x1, y, sz, 0.25f32, -0.25f32, true, "minecraft:glowstone", "128", false, cfg)
+    draw_preview_slot("ed.pv.c0", x2, y, sz, 0.0f32, 0.25f32, true, "minecraft:iron_ingot", "9", false, cfg)
+    draw_preview_slot("ed.pv.c1", x2, y, sz, 0.25f32, -0.25f32, true, "minecraft:iron_block", "1", false, cfg)
+    draw_preview_slot("ed.pv.c2", x2, y, sz, -0.25f32, -0.25f32, true, "minecraft:iron_nugget", "81", false, cfg)
+    marrow.Ui.pop_clip()
+    sz + 6.0f32
+}
+
+priv fn cfg_row_bg(rx: f32, ry: f32, rw: f32, rh: f32, opt: u8, mut selected: u8, label: str) needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(rx, ry, rw, rh)
+    let hov: bool = marrow.Ui.hit_test(r)
+    if hov { selected = opt }
+    if selected == opt {
+        ui_fill(r, 0x2C2C_2CFFu32)
+        ui_fill(marrow.rect(rx, ry, 2.0f32, rh), 0xB81D_34FFu32)
+    }
+    let lh: f32 = marrow.Ui.line_height(0u8, 0.75f32)
+    marrow.Ui.glyph_run("", label, rx + 6.0f32, snap(ry + (rh - lh) * 0.5f32), 0u8, 0.75f32, 0xF2F2_EFFFu32, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+}
+
+priv fn cfg_group_header(id: str, title: str, expanded: bool, rx: f32, ry: f32, rw: f32, rh: f32) -> bool needs { marrow.Ui } {
+    let r: marrow.Rect = marrow.rect(rx, ry, rw, rh)
+    let it: marrow.Interaction = marrow.Ui.sense_ex(id, marrow.UiRole.Toggle, title, 0.0f32, expanded, true, r)
+    ui_fill(r, if it.hovered { 0x3838_38FFu32 } else { 0x2626_26FFu32 })
+    ui_fill(marrow.rect(rx, ry + rh - 1.0f32, rw, 1.0f32), 0x4A4A_4AFFu32)
+    let prefix: str = if expanded { "[-] ".clone() } else { "[+] ".clone() }
+    let lbl: str = "${prefix}${title}"
+    let lh: f32 = marrow.Ui.line_height(0u8, 0.75f32)
+    marrow.Ui.glyph_run("", lbl, rx + 5.0f32, snap(ry + (rh - lh) * 0.5f32), 0u8, 0.75f32, 0xF2CF_76FFu32, marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE)
+    if it.clicked { !expanded } else { expanded }
+}
+
+priv fn render_config_screen(mut ui: EdUiState) -> EdUiAction needs { marrow.Ui } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    marrow.Ui.capture_mouse()
+    ui_fill(marrow.rect(0.0f32, 0.0f32, vw, vh), 0x0000_00B8u32)
+
+    let pw: f32 = snap(if vw - 24.0f32 < 480.0f32 { vw - 24.0f32 } else { 480.0f32 })
+    let ph: f32 = snap(if vh - 24.0f32 < 296.0f32 { vh - 24.0f32 } else { 296.0f32 })
+    let px: f32 = snap((vw - pw) * 0.5f32)
+    let py: f32 = snap((vh - ph) * 0.5f32)
+    let panel: marrow.Rect = marrow.rect(px, py, pw, ph)
+    marrow.Ui.r#region("ed.cfg.screen", panel, true)
+    marrow.Ui.nine_slice(theme.SPR_PANEL_DARK, panel, 1.0f32, false, 0xFFFF_FFFFu32)
+
+    // Title + 3 category tabs.
+    marrow.Ui.glyph_run("ed.cfg.title", "Extended Drawers Config", px + 10.0f32, py + 8.0f32, 0u8, 1.0f32, 0xF2F2_EFFFu32, marrow.GLYPH_FLAG_SHADOW)
+    let tab_y: f32 = py + 22.0f32
+    let tab_w: f32 = 84.0f32
+    if ui_button_small("ed.cfg.tab.storage", "Storage", marrow.rect(px + 10.0f32, tab_y, tab_w, 18.0f32), true, ui.draft.tab == .Storage) {
+        ui.draft.tab = .Storage
+        ui.draft.selected_opt = 0u8
+        marrow.Ui.set_scroll_offset("ed.cfg.scroll", 0.0f32)
+    }
+    if ui_button_small("ed.cfg.tab.misc", "Misc", marrow.rect(px + 98.0f32, tab_y, tab_w, 18.0f32), true, ui.draft.tab == .Misc) {
+        ui.draft.tab = .Misc
+        ui.draft.selected_opt = 8u8
+        marrow.Ui.set_scroll_offset("ed.cfg.scroll", 0.0f32)
+    }
+    if ui_button_small("ed.cfg.tab.client", "Client", marrow.rect(px + 186.0f32, tab_y, tab_w, 18.0f32), true, ui.draft.tab == .Client) {
+        ui.draft.tab = .Client
+        ui.draft.selected_opt = 16u8
+        marrow.Ui.set_scroll_offset("ed.cfg.scroll", 0.0f32)
+    }
+
+    // Left scrollable recessed well + right description/preview well.
+    let body_y: f32 = py + 44.0f32
+    let body_h: f32 = ph - 76.0f32
+    let right_w: f32 = snap(if pw > 420.0f32 { 176.0f32 } else { pw * 0.36f32 })
+    let left_w: f32 = pw - right_w - 28.0f32
+    let left_r: marrow.Rect = marrow.rect(px + 10.0f32, body_y, left_w, body_h)
+    let right_r: marrow.Rect = marrow.rect(px + 18.0f32 + left_w, body_y, right_w, body_h)
+    ui_well_dark(left_r, 0x1414_14FFu32)
+    ui_well_dark(right_r, 0x1414_14FFu32)
+
+    let row_h: f32 = 22.0f32
+    let row_count: u32 = match ui.draft.tab {
+        .Storage => 5u32 + (if ui.draft.expand_upgrades { 4u32 } else { 0u32 }),
+        .Misc => 8u32,
+        .Client => 7u32 + (if ui.draft.expand_layout { 6u32 } else { 0u32 }) + (if ui.draft.expand_icons { 4u32 } else { 0u32 }),
+    }
+    let content_h: f32 = row_count.to_f32() * row_h + 4.0f32
+    let view_h: f32 = body_h - 4.0f32
+    let need_sb: bool = content_h > view_h
+    let sb_w: f32 = if need_sb { 8.0f32 } else { 0.0f32 }
+    let scroll_y: f32 = marrow.Ui.scroll_offset("ed.cfg.scroll", left_r, content_h, view_h, 22.0f32)
+
+    let rx: f32 = left_r.x + 2.0f32
+    let rw: f32 = left_r.w - 4.0f32 - sb_w
+    let ctrl_w: f32 = 96.0f32
+    let cx_ctrl: f32 = rx + rw - ctrl_w - 4.0f32
+    let ry: f32 = snap(left_r.y + 2.0f32 - scroll_y)
+    let focused: bool = false
+    let sel: u8 = ui.draft.selected_opt
+
+    marrow.Ui.push_clip(marrow.rect(rx, left_r.y + 2.0f32, rw, view_h))
+    match ui.draft.tab {
+        .Storage => {
+            cfg_row_bg(rx, ry, rw, row_h, 0u8, mut sel, "Drawer capacity")
+            let (v0, _): (str, bool) = ui_validated_edit("ed.cfg.dc", ui.draft.s_drawer_cap, "1024", 20u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_drawer_cap, 1i64, ED_I64_MAX).is_some(), mut focused)
+            ui.draft.s_drawer_cap = move v0; ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 1u8, mut sel, "Compacting capacity")
+            let (v1, _): (str, bool) = ui_validated_edit("ed.cfg.cc", ui.draft.s_comp_cap, "1024", 20u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_comp_cap, 1i64, ED_I64_MAX).is_some(), mut focused)
+            ui.draft.s_comp_cap = move v1; ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 2u8, mut sel, "Stack size affects cap")
+            ui.draft.cfg.stack_size_affects_capacity = ui_checkbox("ed.cfg.ss", "Stack size affects cap", ui.draft.cfg.stack_size_affects_capacity, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 3u8, mut sel, "Slot count affects cap")
+            ui.draft.cfg.slot_count_affects_capacity = ui_checkbox("ed.cfg.sc", "Slot count affects cap", ui.draft.cfg.slot_count_affects_capacity, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            ui.draft.expand_upgrades = cfg_group_header("ed.cfg.grp.upg", "Upgrade multipliers", ui.draft.expand_upgrades, rx, ry, rw, row_h)
+            ry += row_h
+            if ui.draft.expand_upgrades {
+                cfg_row_bg(rx, ry, rw, row_h, 4u8, mut sel, "  Upgrade I")
+                let (u1, _): (str, bool) = ui_validated_edit("ed.cfg.t1", ui.draft.s_t1, "2", 10u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_t1, 1i64, ED_I32_MAX).is_some(), mut focused)
+                ui.draft.s_t1 = move u1; ry += row_h
+
+                cfg_row_bg(rx, ry, rw, row_h, 5u8, mut sel, "  Upgrade II")
+                let (u2, _): (str, bool) = ui_validated_edit("ed.cfg.t2", ui.draft.s_t2, "4", 10u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_t2, 1i64, ED_I32_MAX).is_some(), mut focused)
+                ui.draft.s_t2 = move u2; ry += row_h
+
+                cfg_row_bg(rx, ry, rw, row_h, 6u8, mut sel, "  Upgrade III")
+                let (u3, _): (str, bool) = ui_validated_edit("ed.cfg.t3", ui.draft.s_t3, "8", 10u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_t3, 1i64, ED_I32_MAX).is_some(), mut focused)
+                ui.draft.s_t3 = move u3; ry += row_h
+
+                cfg_row_bg(rx, ry, rw, row_h, 7u8, mut sel, "  Upgrade IV")
+                let (u4, _): (str, bool) = ui_validated_edit("ed.cfg.t4", ui.draft.s_t4, "16", 10u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_t4, 1i64, ED_I32_MAX).is_some(), mut focused)
+                ui.draft.s_t4 = move u4
+            }
+        }
+        .Misc => {
+            cfg_row_bg(rx, ry, rw, row_h, 8u8, mut sel, "Insert all window")
+            let (vi, _): (str, bool) = ui_validated_edit("ed.cfg.iat", ui.draft.s_insert_time, "10", 4u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_insert_time, 1i64, 20i64).is_some(), mut focused)
+            ui.draft.s_insert_time = move vi; ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 9u8, mut sel, "Front breaking")
+            if ui_button_small("ed.cfg.fb", breaking_label(ui.draft.cfg.front_breaking), marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), true, false) {
+                ui.draft.cfg.front_breaking = breaking_next(ui.draft.cfg.front_breaking)
+            }
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 10u8, mut sel, "Side breaking")
+            if ui_button_small("ed.cfg.sb", breaking_label(ui.draft.cfg.side_breaking), marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), true, false) {
+                ui.draft.cfg.side_breaking = breaking_next(ui.draft.cfg.side_breaking)
+            }
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 11u8, mut sel, "Caching mode")
+            if ui_button_small("ed.cfg.cm", caching_label(ui.draft.cfg.caching_mode), marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), true, false) {
+                ui.draft.cfg.caching_mode = caching_next(ui.draft.cfg.caching_mode)
+            }
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 12u8, mut sel, "Prevent overflow")
+            ui.draft.cfg.block_upgrade_removals_with_overflow = ui_checkbox("ed.cfg.ov", "Prevent overflow", ui.draft.cfg.block_upgrade_removals_with_overflow, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 13u8, mut sel, "Allow recursion")
+            ui.draft.cfg.allow_recursion = ui_checkbox("ed.cfg.rec", "Allow recursion", ui.draft.cfg.allow_recursion, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 14u8, mut sel, "Drop drawer contents")
+            ui.draft.cfg.drawers_drop_contents_on_break = ui_checkbox("ed.cfg.drop", "Drop drawer contents", ui.draft.cfg.drawers_drop_contents_on_break, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 15u8, mut sel, "Drop in creative")
+            ui.draft.cfg.drop_drawers_in_creative = ui_checkbox("ed.cfg.cdrop", "Drop in creative", ui.draft.cfg.drop_drawers_in_creative, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+        }
+        .Client => {
+            cfg_row_bg(rx, ry, rw, row_h, 16u8, mut sel, "Item render dist")
+            let (d0, _): (str, bool) = ui_validated_edit("ed.cfg.id", ui.draft.s_item_dist, "64", 4u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_item_dist, 16i64, 256i64).is_some(), mut focused)
+            ui.draft.s_item_dist = move d0; ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 17u8, mut sel, "Icon render dist")
+            let (d1, _): (str, bool) = ui_validated_edit("ed.cfg.cd", ui.draft.s_icon_dist, "16", 4u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_icon_dist, 16i64, 256i64).is_some(), mut focused)
+            ui.draft.s_icon_dist = move d1; ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 18u8, mut sel, "Text render dist")
+            let (d2, _): (str, bool) = ui_validated_edit("ed.cfg.td", ui.draft.s_text_dist, "32", 4u32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32), parse_range_i64(ui.draft.s_text_dist, 16i64, 256i64).is_some(), mut focused)
+            ui.draft.s_text_dist = move d2; ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 19u8, mut sel, "Display empty count")
+            ui.draft.cfg.display_empty_count = ui_checkbox("ed.cfg.dec", "Display empty count", ui.draft.cfg.display_empty_count, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            cfg_row_bg(rx, ry, rw, row_h, 20u8, mut sel, "Indicate full drawers")
+            ui.draft.cfg.indicate_full_drawers = ui_checkbox("ed.cfg.ifd", "Indicate full drawers", ui.draft.cfg.indicate_full_drawers, marrow.rect(rx + rw - 20.0f32, ry + 4.0f32, 14.0f32, 14.0f32))
+            ry += row_h
+
+            ui.draft.expand_layout = cfg_group_header("ed.cfg.grp.lay", "Layout", ui.draft.expand_layout, rx, ry, rw, row_h)
+            ry += row_h
+            if ui.draft.expand_layout {
+                cfg_row_bg(rx, ry, rw, row_h, 21u8, mut sel, "  Small item scale")
+                ui.draft.cfg.small_item_scale = ui_slider("ed.cfg.sis", "Small item scale", ui.draft.cfg.small_item_scale, 0.0f32, 2.0f32, 0.05f32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32))
+                ry += row_h
+                cfg_row_bg(rx, ry, rw, row_h, 22u8, mut sel, "  Large item scale")
+                ui.draft.cfg.large_item_scale = ui_slider("ed.cfg.lis", "Large item scale", ui.draft.cfg.large_item_scale, 0.0f32, 2.0f32, 0.05f32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32))
+                ry += row_h
+                cfg_row_bg(rx, ry, rw, row_h, 23u8, mut sel, "  Small text scale")
+                ui.draft.cfg.small_text_scale = ui_slider("ed.cfg.sts", "Small text scale", ui.draft.cfg.small_text_scale, 0.0f32, 2.0f32, 0.05f32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32))
+                ry += row_h
+                cfg_row_bg(rx, ry, rw, row_h, 24u8, mut sel, "  Large text scale")
+                ui.draft.cfg.large_text_scale = ui_slider("ed.cfg.lts", "Large text scale", ui.draft.cfg.large_text_scale, 0.0f32, 2.0f32, 0.05f32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32))
+                ry += row_h
+                cfg_row_bg(rx, ry, rw, row_h, 25u8, mut sel, "  Small text offset")
+                ui.draft.cfg.small_text_offset = ui_slider("ed.cfg.sto", "Small text offset", ui.draft.cfg.small_text_offset, 0.5f32, 1.5f32, 0.05f32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32))
+                ry += row_h
+                cfg_row_bg(rx, ry, rw, row_h, 26u8, mut sel, "  Large text offset")
+                ui.draft.cfg.large_text_offset = ui_slider("ed.cfg.lto", "Large text offset", ui.draft.cfg.large_text_offset, 0.5f32, 1.5f32, 0.05f32, marrow.rect(cx_ctrl, ry + 2.0f32, ctrl_w, 18.0f32))
+                ry += row_h
+            }
+
+            ui.draft.expand_icons = cfg_group_header("ed.cfg.grp.ico", "Icons", ui.draft.expand_icons, rx, ry, rw, row_h)
+            ry += row_h
+            if ui.draft.expand_icons {
+                let iw: f32 = 132.0f32
+                let ix: f32 = rx + rw - iw - 4.0f32
+                cfg_row_bg(rx, ry, rw, row_h, 27u8, mut sel, "  Locked icon")
+                let (i0, _): (str, bool) = ui_validated_edit("ed.cfg.il", ui.draft.s_locked_icon, "", 128u32, marrow.rect(ix, ry + 2.0f32, iw, 18.0f32), is_valid_identifier(ui.draft.s_locked_icon.trim()), mut focused)
+                ui.draft.s_locked_icon = move i0; ry += row_h
+
+                cfg_row_bg(rx, ry, rw, row_h, 28u8, mut sel, "  Voiding icon")
+                let (i1, _): (str, bool) = ui_validated_edit("ed.cfg.iv", ui.draft.s_voiding_icon, "", 128u32, marrow.rect(ix, ry + 2.0f32, iw, 18.0f32), is_valid_identifier(ui.draft.s_voiding_icon.trim()), mut focused)
+                ui.draft.s_voiding_icon = move i1; ry += row_h
+
+                cfg_row_bg(rx, ry, rw, row_h, 29u8, mut sel, "  Hidden icon")
+                let (i2, _): (str, bool) = ui_validated_edit("ed.cfg.ih", ui.draft.s_hidden_icon, "", 128u32, marrow.rect(ix, ry + 2.0f32, iw, 18.0f32), is_valid_identifier(ui.draft.s_hidden_icon.trim()), mut focused)
+                ui.draft.s_hidden_icon = move i2; ry += row_h
+
+                cfg_row_bg(rx, ry, rw, row_h, 30u8, mut sel, "  Duping icon")
+                let (i3, _): (str, bool) = ui_validated_edit("ed.cfg.ip", ui.draft.s_duping_icon, "", 128u32, marrow.rect(ix, ry + 2.0f32, iw, 18.0f32), is_valid_identifier(ui.draft.s_duping_icon.trim()), mut focused)
+                ui.draft.s_duping_icon = move i3
+            }
+        }
+    }
+    marrow.Ui.pop_clip()
+    ui.draft.selected_opt = sel
+    ui.any_text_focused = focused
+
+    // Chunky pixel scrollbar when needed.
+    if need_sb {
+        let track: marrow.Rect = marrow.rect(left_r.x + left_r.w - sb_w - 2.0f32, left_r.y + 2.0f32, sb_w, view_h)
+        let max_s: f32 = content_h - view_h
+        let (ns, _): (f32, marrow.Interaction) = marrow.Ui.drag_axis("ed.cfg.sb_drag", "Scroll", scroll_y, 0.0f32, max_s, 1.0f32, true, track)
+        if ns != scroll_y { marrow.Ui.set_scroll_offset("ed.cfg.scroll", ns) }
+        marrow.Ui.nine_slice(theme.SPR_SCROLL_TRACK, track, 1.0f32, false, 0xFFFF_FFFFu32)
+        let th_raw: f32 = (view_h / content_h) * view_h
+        let th: f32 = snap(if th_raw < 16.0f32 { 16.0f32 } else { th_raw })
+        let frac: f32 = if max_s > 0.0f32 { ns / max_s } else { 0.0f32 }
+        let ty: f32 = snap(track.y + (view_h - th) * frac)
+        marrow.Ui.nine_slice(theme.SPR_SCROLL_THUMB, marrow.rect(track.x, ty, sb_w, th), 1.0f32, false, 0xFFFF_FFFFu32)
+    }
+
+    // Right description & live preview pane.
+    let dx: f32 = right_r.x + 6.0f32
+    let dw: f32 = right_r.w - 12.0f32
+    let dy: f32 = right_r.y + 6.0f32
+    let (otitle, odesc, owarn): (str, str, str) = opt_meta(sel, ui.draft)
+    marrow.Ui.glyph_run("ed.cfg.otitle", otitle, dx, dy, 0u8, 0.75f32, 0xF2CF_76FFu32, marrow.GLYPH_FLAG_SHADOW)
+    dy += 14.0f32
+    if sel >= 21u8 && sel <= 26u8 {
+        dy += draw_layout_preview(dx, dy, dw, ui.config_in_world, ui.draft.cfg)
+    } else if sel >= 27u8 && sel <= 30u8 && ui.config_in_world {
+        let sid: str = match sel {
+            27u8 => ui.draft.s_locked_icon.clone(),
+            28u8 => ui.draft.s_voiding_icon.clone(),
+            29u8 => ui.draft.s_hidden_icon.clone(),
+            _ => ui.draft.s_duping_icon.clone(),
+        }
+        if is_valid_identifier(sid.trim()) {
+            let iid: str = sprite_id_to_item_id(sid)
+            let box_r: marrow.Rect = marrow.rect(snap(dx + (dw - 36.0f32) * 0.5f32), dy, 36.0f32, 36.0f32)
+            ui_well_light(box_r, 0x2222_22FFu32)
+            ui_item_icon("ed.cfg.icopv", iid, marrow.rect(box_r.x + 2.0f32, box_r.y + 2.0f32, 32.0f32, 32.0f32))
+            dy += 42.0f32
+        }
+    }
+    dy = ui_draw_wrapped(odesc, dx, dy, dw, 0.75f32, 0xD0D0_CCFFu32)
+    if !owarn.is_empty() {
+        let _ = ui_draw_wrapped(owarn, dx, dy + 4.0f32, dw, 0.75f32, 0xF2CF_76FFu32)
+    }
+    if ui_button_small("ed.cfg.reset_one", "Reset Option", marrow.rect(dx, right_r.y + right_r.h - 24.0f32, dw, 18.0f32), true, false) {
+        reset_one_opt(mut ui.draft, sel)
+    }
+
+    // Bottom action bar.
+    let by: f32 = py + ph - 26.0f32
+    if ui_button("ed.cfg.reset_all", "Reset All", marrow.rect(px + 10.0f32, by, 80.0f32, 20.0f32), true) {
+        let keep_tab: ConfigTab = ui.draft.tab
+        ui.draft = ConfigDraft.from_cfg(EdConfig.defaults())
+        ui.draft.tab = keep_tab
+    }
+    let built: Option<EdConfig> = ui.draft.try_build()
+    let can_save: bool = built.is_some()
+    let cancel_c: bool = ui_button("ed.cfg.cancel", "Cancel", marrow.rect(px + pw - 174.0f32, by, 78.0f32, 20.0f32), true)
+    let save_c: bool = ui_button("ed.cfg.save", "Save & Done", marrow.rect(px + pw - 90.0f32, by, 80.0f32, 20.0f32), can_save)
+    if save_c {
+        if built is .Some(nc) {
+            return .SaveConfig { cfg: move nc }
+        }
+    }
+    if cancel_c {
+        return .CloseOnly
+    }
+    .None
+}
+
+/// Renders whichever Extended Drawers screen is currently open.
+pub fn render_ed_screen(mut ui: EdUiState) -> EdUiAction needs { marrow.Ui } {
+    match ui.kind {
+        .None => .None,
+        .Limiter => render_limiter_screen(mut ui),
+        .Config => render_config_screen(mut ui),
+    }
+}

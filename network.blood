@@ -1,0 +1,1179 @@
+namespace extendeddrawers
+
+// Connected-component drawer network graph (6-neighbor adjacency, cycle-safe,
+// multi-access-point, exact merge on place and BFS split on break) with all 3
+// upstream `CachingMode`s (`None`, `Simple`, `Smart`), `UpdateHandler` queueing,
+// `ShadowDrawer` virtual filtered views (zero double-counting), and `/drawercache`
+// diagnostics.
+
+/// Pending per-graph update severity matching upstream `UpdateHandler.ChangeType`.
+@derive(Copy, Eq)
+pub enum ChangeType {
+    /// No update queued.
+    None
+    /// Item count changed (recalculate shadow drawers and access-point comparators).
+    Count
+    /// Slot item or lock/void state changed (re-sort cache + recalculate).
+    Content
+    /// Graph topology changed (merge/split/add/remove).
+    Structure
+}
+
+@budget(max_heap_allocs: 0)
+priv fn change_rank(c: ChangeType) -> u8 {
+    match c {
+        .None => 0u8,
+        .Count => 1u8,
+        .Content => 2u8,
+        .Structure => 3u8,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn change_max(a: ChangeType, b: ChangeType) -> ChangeType {
+    if change_rank(b) > change_rank(a) { b } else { a }
+}
+
+/// Reference to one `ModifierDrawerStorage` inside a graph (never a `ShadowDrawer`).
+@derive(Copy, Eq)
+pub struct NetPartRef {
+    /// Coordinate of the backing `DrawerNode`.
+    pub pos: BlockCoord
+    /// Standard slot index (`0..=3`), or `0` when `is_compacting` is true.
+    pub slot: u8
+    /// True when this part refers to a `CompactingStorage`.
+    pub is_compacting: bool
+    /// Cached priority key (`0..=7`) used during sorting.
+    pub prio: u8
+}
+
+/// One connected component of Extended Drawers network blocks.
+pub struct DrawerGraph {
+    /// Unique monotonic graph ID.
+    pub id: u64
+    /// Dimension of all nodes in this graph.
+    pub dim: i32
+    /// All network component coordinates (drawers, compacting, shadow, access point, connector).
+    pub nodes: Vec<BlockCoord>
+    /// Active caching mode for this graph.
+    pub mode: CachingMode
+    /// True when `cached_parts` is populated (`Simple` mode).
+    pub simple_valid: bool
+    /// Cached priority-sorted storage parts (`Simple` and `Smart` modes).
+    pub cached_parts: Vec<NetPartRef>
+    /// Cached storage-bearing node coordinates (`Smart` mode).
+    pub smart_cached: Vec<BlockCoord>
+    /// Uncached / dirty node coordinates awaiting refresh (`Smart` mode).
+    pub smart_missing: Vec<BlockCoord>
+    /// Queued update for the next `tick_updates`.
+    pub queued: ChangeType
+}
+
+priv fn graph_new(id: u64, dim: i32, mode: CachingMode) -> DrawerGraph {
+    DrawerGraph {
+        id,
+        dim,
+        nodes: Vec.new<BlockCoord>(),
+        mode,
+        simple_valid: false,
+        cached_parts: Vec.new<NetPartRef>(),
+        smart_cached: Vec.new<BlockCoord>(),
+        smart_missing: Vec.new<BlockCoord>(),
+        queued: .Structure,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vec_coord_find(v: Vec<BlockCoord>, c: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == c { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn vec_coord_push_unique(mut v: Vec<BlockCoord>, c: BlockCoord) {
+    if vec_coord_find(v, c).is_none() { v.push(c) }
+}
+
+priv fn vec_coord_remove(mut v: Vec<BlockCoord>, c: BlockCoord) -> bool {
+    let .Some(i) = vec_coord_find(v, c) else { return false }
+    let last: u64 = v.len() - 1u64
+    if i != last { v[i] = v[last] }
+    let _ = try { v.pop()? } catch { NotFound { .. } => c }
+    true
+}
+
+priv fn vec_parts_remove_pos(mut parts: Vec<NetPartRef>, pos: BlockCoord) {
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts[i].pos == pos {
+            let last: u64 = parts.len() - 1u64
+            if i != last { parts[i] = parts[last] }
+            let _ = try { parts.pop()? } catch {
+                NotFound { .. } => NetPartRef { pos, slot: 0u8, is_compacting: false, prio: 0u8 },
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn part_cmp(a: NetPartRef, b: NetPartRef) -> Ordering {
+    if a.prio < b.prio { return .Less }
+    if a.prio > b.prio { return .Greater }
+    let cc: Ordering = coord_cmp(a.pos, b.pos)
+    if cc != .Equal { return cc }
+    if a.slot < b.slot { return .Less }
+    if a.slot > b.slot { return .Greater }
+    .Equal
+}
+
+/// Authoritative world state for all placed Extended Drawers blocks and their graphs.
+pub struct EdWorld {
+    /// All placed standard and compacting drawers.
+    pub drawers: Vec<DrawerNode>
+    /// All placed shadow drawers.
+    pub shadows: Vec<ShadowDrawerNode>
+    /// All placed access points.
+    pub access_points: Vec<AccessPointNode>
+    /// All placed connectors.
+    pub connectors: Vec<ConnectorNode>
+    /// Connected-component network graphs.
+    pub graphs: Vec<DrawerGraph>
+    /// Next monotonic graph ID.
+    pub next_graph_id: u64
+    /// Monotonic state revision incremented on every persistent mutation.
+    pub revision: u64
+}
+
+/// Creates an empty `EdWorld`.
+pub fn EdWorld.new() -> EdWorld {
+    EdWorld {
+        drawers: Vec.new<DrawerNode>(),
+        shadows: Vec.new<ShadowDrawerNode>(),
+        access_points: Vec.new<AccessPointNode>(),
+        connectors: Vec.new<ConnectorNode>(),
+        graphs: Vec.new<DrawerGraph>(),
+        next_graph_id: 1u64,
+        revision: 0u64,
+    }
+}
+
+/// Removes all blocks and graphs from `w`.
+pub fn EdWorld.clear(mut w: EdWorld) {
+    w.drawers.clear()
+    w.shadows.clear()
+    w.access_points.clear()
+    w.connectors.clear()
+    w.graphs.clear()
+    w.next_graph_id = 1u64
+    w.revision += 1u64
+}
+
+/// Finds a `DrawerNode` index at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.find_drawer(w: EdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        if w.drawers[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a `ShadowDrawerNode` index at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.find_shadow(w: EdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.shadows.len() {
+        if w.shadows[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds an `AccessPointNode` index at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.find_access_point(w: EdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.access_points.len() {
+        if w.access_points[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds a `ConnectorNode` index at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.find_connector(w: EdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.connectors.len() {
+        if w.connectors[i].pos == pos { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when any Extended Drawers block is tracked at `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.has_node(w: EdWorld, pos: BlockCoord) -> bool {
+    w.find_drawer(pos).is_some()
+        || w.find_shadow(pos).is_some()
+        || w.find_access_point(pos).is_some()
+        || w.find_connector(pos).is_some()
+}
+
+/// Finds the `DrawerGraph` index containing `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.find_graph(w: EdWorld, pos: BlockCoord) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.graphs.len() {
+        if w.graphs[i].dim == pos.dim && vec_coord_find(w.graphs[i].nodes, pos).is_some() {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn nw_remove_record_only(mut w: EdWorld, pos: BlockCoord) {
+    if w.find_drawer(pos) is .Some(i) {
+        let last: u64 = w.drawers.len() - 1u64
+        if i != last { w.drawers[i] = w.drawers[last] }
+        let _ = try { w.drawers.pop()? } catch { NotFound { .. } => DrawerNode.new(pos, .SingleDrawer, content.FACE_NORTH, ATTACH_WALL) }
+    }
+    if w.find_shadow(pos) is .Some(i) {
+        let last: u64 = w.shadows.len() - 1u64
+        if i != last { w.shadows[i] = w.shadows[last] }
+        let _ = try { w.shadows.pop()? } catch { NotFound { .. } => ShadowDrawerNode.new(pos, content.FACE_NORTH, ATTACH_WALL) }
+    }
+    if w.find_access_point(pos) is .Some(i) {
+        let last: u64 = w.access_points.len() - 1u64
+        if i != last { w.access_points[i] = w.access_points[last] }
+        let _ = try { w.access_points.pop()? } catch { NotFound { .. } => AccessPointNode { pos, last_comparator: 255u8 } }
+    }
+    if w.find_connector(pos) is .Some(i) {
+        let last: u64 = w.connectors.len() - 1u64
+        if i != last { w.connectors[i] = w.connectors[last] }
+        let _ = try { w.connectors.pop()? } catch { NotFound { .. } => ConnectorNode { pos } }
+    }
+}
+
+priv fn nw_graph_add_node(mut w: EdWorld, pos: BlockCoord, mode: CachingMode) {
+    if w.find_graph(pos) is .Some(gi) {
+        // Node replaced in-place (e.g. drawer -> connector).
+        w.graphs[gi].simple_valid = false
+        vec_parts_remove_pos(mut w.graphs[gi].cached_parts, pos)
+        let _ = vec_coord_remove(mut w.graphs[gi].smart_cached, pos)
+        vec_coord_push_unique(mut w.graphs[gi].smart_missing, pos)
+        w.graphs[gi].queued = change_max(w.graphs[gi].queued, .Structure)
+        return
+    }
+    // Collect distinct adjacent graph IDs across all 6 faces.
+    let adj_ids: Vec<u64> = Vec.new<u64>()
+    let f: u8 = 0u8
+    while f < 6u8 {
+        let nb: BlockCoord = pos.offset(f)
+        if w.find_graph(nb) is .Some(gi) {
+            let gid: u64 = w.graphs[gi].id
+            if !adj_ids.contains(gid) { adj_ids.push(gid) }
+        }
+        f += 1u8
+    }
+    if adj_ids.is_empty() {
+        let g: DrawerGraph = graph_new(w.next_graph_id, pos.dim, mode)
+        w.next_graph_id += 1u64
+        g.nodes.push(pos)
+        if mode == .Smart { g.smart_missing.push(pos) }
+        w.graphs.push(move g)
+        return
+    }
+    // Merge all adjacent graphs into the first one.
+    let primary_id: u64 = adj_ids[0u64]
+    let k: u64 = 1u64
+    while k < adj_ids.len() {
+        let other_id: u64 = adj_ids[k]
+        let oi_opt: Option<u64> = nw_find_graph_by_id(w, other_id)
+        if oi_opt is .Some(oi) {
+            let last: u64 = w.graphs.len() - 1u64
+            let other: DrawerGraph = if oi == last {
+                try { w.graphs.pop()? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+            } else {
+                let tail: DrawerGraph = try { w.graphs.pop()? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+                try { w.graphs.replace(oi, move tail)? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+            }
+            if nw_find_graph_by_id(w, primary_id) is .Some(pi) {
+                let ni: u64 = 0u64
+                while ni < other.nodes.len() {
+                    vec_coord_push_unique(mut w.graphs[pi].nodes, other.nodes[ni])
+                    ni += 1u64
+                }
+                if w.graphs[pi].mode == .Smart && other.mode == .Smart {
+                    let ci: u64 = 0u64
+                    while ci < other.smart_cached.len() {
+                        vec_coord_push_unique(mut w.graphs[pi].smart_cached, other.smart_cached[ci])
+                        ci += 1u64
+                    }
+                    let mi: u64 = 0u64
+                    while mi < other.smart_missing.len() {
+                        vec_coord_push_unique(mut w.graphs[pi].smart_missing, other.smart_missing[mi])
+                        mi += 1u64
+                    }
+                    let pp: u64 = 0u64
+                    while pp < other.cached_parts.len() {
+                        w.graphs[pi].cached_parts.push(other.cached_parts[pp])
+                        pp += 1u64
+                    }
+                } else {
+                    w.graphs[pi].simple_valid = false
+                    w.graphs[pi].cached_parts.clear()
+                    w.graphs[pi].smart_cached.clear()
+                    w.graphs[pi].smart_missing.clear()
+                    if w.graphs[pi].mode == .Smart {
+                        let ri: u64 = 0u64
+                        while ri < w.graphs[pi].nodes.len() {
+                            let nc: BlockCoord = w.graphs[pi].nodes[ri]
+                            w.graphs[pi].smart_missing.push(nc)
+                            ri += 1u64
+                        }
+                    }
+                }
+                w.graphs[pi].simple_valid = false
+                w.graphs[pi].queued = .Structure
+            }
+        }
+        k += 1u64
+    }
+    if nw_find_graph_by_id(w, primary_id) is .Some(pi) {
+        w.graphs[pi].nodes.push(pos)
+        w.graphs[pi].simple_valid = false
+        if w.graphs[pi].mode == .Smart {
+            vec_coord_push_unique(mut w.graphs[pi].smart_missing, pos)
+        }
+        w.graphs[pi].queued = .Structure
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nw_find_graph_by_id(w: EdWorld, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < w.graphs.len() {
+        if w.graphs[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn nw_graph_remove_node(mut w: EdWorld, pos: BlockCoord, mode: CachingMode) {
+    let .Some(gi) = w.find_graph(pos) else { return }
+    let _ = vec_coord_remove(mut w.graphs[gi].nodes, pos)
+    if w.graphs[gi].nodes.is_empty() {
+        let last: u64 = w.graphs.len() - 1u64
+        if gi == last {
+            let _ = try { w.graphs.pop()? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+        } else {
+            let tail: DrawerGraph = try { w.graphs.pop()? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+            let _ = try { w.graphs.replace(gi, move tail)? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+        }
+        return
+    }
+    // Extract the old graph and partition remaining nodes into connected components via BFS.
+    let last: u64 = w.graphs.len() - 1u64
+    let old: DrawerGraph = if gi == last {
+        try { w.graphs.pop()? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+    } else {
+        let tail: DrawerGraph = try { w.graphs.pop()? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+        try { w.graphs.replace(gi, move tail)? } catch { NotFound { .. } => graph_new(0u64, pos.dim, mode) }
+    }
+    let n: u64 = old.nodes.len()
+    let visited: Vec<bool> = Vec.with_capacity<bool>(n)
+    let vi: u64 = 0u64
+    while vi < n { visited.push(false); vi += 1u64 }
+
+    let first_comp: bool = true
+    let start: u64 = 0u64
+    while start < n {
+        if visited[start] { start += 1u64; continue }
+        let gid: u64 = if first_comp {
+            first_comp = false
+            old.id
+        } else {
+            let nid: u64 = w.next_graph_id
+            w.next_graph_id += 1u64
+            nid
+        }
+        let g: DrawerGraph = graph_new(gid, old.dim, old.mode)
+        let queue: Vec<u64> = Vec.new<u64>()
+        visited[start] = true
+        queue.push(start)
+        let head: u64 = 0u64
+        while head < queue.len() {
+            let ui: u64 = queue[head]
+            head += 1u64
+            let uc: BlockCoord = old.nodes[ui]
+            g.nodes.push(uc)
+            let j: u64 = 0u64
+            while j < n {
+                if !visited[j] && uc.is_adjacent(old.nodes[j]) {
+                    visited[j] = true
+                    queue.push(j)
+                }
+                j += 1u64
+            }
+        }
+        if g.mode == .Smart {
+            let ci: u64 = 0u64
+            while ci < g.nodes.len() {
+                let nc: BlockCoord = g.nodes[ci]
+                if vec_coord_find(old.smart_cached, nc).is_some() {
+                    g.smart_cached.push(nc)
+                } else if vec_coord_find(old.smart_missing, nc).is_some() {
+                    g.smart_missing.push(nc)
+                }
+                ci += 1u64
+            }
+            let pi: u64 = 0u64
+            while pi < old.cached_parts.len() {
+                let pr: NetPartRef = old.cached_parts[pi]
+                if pr.pos != pos && vec_coord_find(g.nodes, pr.pos).is_some() {
+                    g.cached_parts.push(pr)
+                }
+                pi += 1u64
+            }
+        }
+        g.simple_valid = false
+        g.queued = .Structure
+        w.graphs.push(move g)
+        start += 1u64
+    }
+}
+
+/// Inserts or replaces a `DrawerNode` and updates network graphs.
+pub fn EdWorld.put_drawer(mut w: EdWorld, node: DrawerNode, mode: CachingMode) {
+    let d: DrawerNode = node
+    if !d.is_compacting() { d.sort_slots() }
+    nw_remove_record_only(mut w, d.pos)
+    w.drawers.push(d)
+    nw_graph_add_node(mut w, d.pos, mode)
+    w.revision += 1u64
+}
+
+/// Inserts or replaces a `ShadowDrawerNode` and updates network graphs.
+pub fn EdWorld.put_shadow(mut w: EdWorld, node: ShadowDrawerNode, mode: CachingMode) {
+    nw_remove_record_only(mut w, node.pos)
+    w.shadows.push(node)
+    nw_graph_add_node(mut w, node.pos, mode)
+    w.revision += 1u64
+}
+
+/// Inserts or replaces an `AccessPointNode` and updates network graphs.
+pub fn EdWorld.put_access_point(mut w: EdWorld, pos: BlockCoord, mode: CachingMode) {
+    nw_remove_record_only(mut w, pos)
+    w.access_points.push(AccessPointNode { pos, last_comparator: 255u8 })
+    nw_graph_add_node(mut w, pos, mode)
+    w.revision += 1u64
+}
+
+/// Inserts or replaces a `ConnectorNode` and updates network graphs.
+pub fn EdWorld.put_connector(mut w: EdWorld, pos: BlockCoord, mode: CachingMode) {
+    nw_remove_record_only(mut w, pos)
+    w.connectors.push(ConnectorNode { pos })
+    nw_graph_add_node(mut w, pos, mode)
+    w.revision += 1u64
+}
+
+/// Removes and returns a `DrawerNode` at `pos`, splitting its graph if disconnected.
+pub fn EdWorld.remove_drawer(mut w: EdWorld, pos: BlockCoord, mode: CachingMode) -> Option<DrawerNode> {
+    let .Some(i) = w.find_drawer(pos) else { return .None }
+    let d: DrawerNode = w.drawers[i]
+    let last: u64 = w.drawers.len() - 1u64
+    if i != last { w.drawers[i] = w.drawers[last] }
+    let _ = try { w.drawers.pop()? } catch { NotFound { .. } => d }
+    nw_graph_remove_node(mut w, pos, mode)
+    w.revision += 1u64
+    .Some(d)
+}
+
+/// Removes any non-drawer (or drawer) node at `pos`, returning `true` if one was removed.
+pub fn EdWorld.remove_any(mut w: EdWorld, pos: BlockCoord, mode: CachingMode) -> bool {
+    if !w.has_node(pos) { return false }
+    nw_remove_record_only(mut w, pos)
+    nw_graph_remove_node(mut w, pos, mode)
+    w.revision += 1u64
+    true
+}
+
+/// Rebuilds all connected-component graphs from scratch (used after `on_world_load` or mode change).
+pub fn EdWorld.rebuild_graphs(mut w: EdWorld, mode: CachingMode) {
+    w.graphs.clear()
+    w.next_graph_id = 1u64
+    let all: Vec<BlockCoord> = Vec.with_capacity<BlockCoord>(
+        w.drawers.len() + w.shadows.len() + w.access_points.len() + w.connectors.len(),
+    )
+    let i: u64 = 0u64
+    while i < w.drawers.len() { all.push(w.drawers[i].pos); i += 1u64 }
+    let s: u64 = 0u64
+    while s < w.shadows.len() { all.push(w.shadows[s].pos); s += 1u64 }
+    let a: u64 = 0u64
+    while a < w.access_points.len() { all.push(w.access_points[a].pos); a += 1u64 }
+    let c: u64 = 0u64
+    while c < w.connectors.len() { all.push(w.connectors[c].pos); c += 1u64 }
+    let k: u64 = 0u64
+    while k < all.len() {
+        nw_graph_add_node(mut w, all[k], mode)
+        k += 1u64
+    }
+}
+
+/// Switches all graphs to `mode` if it changed, invalidating stale caches.
+pub fn EdWorld.set_caching_mode(mut w: EdWorld, mode: CachingMode) {
+    let i: u64 = 0u64
+    while i < w.graphs.len() {
+        if w.graphs[i].mode != mode {
+            w.graphs[i].mode = mode
+            w.graphs[i].simple_valid = false
+            w.graphs[i].cached_parts.clear()
+            w.graphs[i].smart_cached.clear()
+            w.graphs[i].smart_missing.clear()
+            if mode == .Smart {
+                let j: u64 = 0u64
+                while j < w.graphs[i].nodes.len() {
+                    let nc: BlockCoord = w.graphs[i].nodes[j]
+                    w.graphs[i].smart_missing.push(nc)
+                    j += 1u64
+                }
+            }
+            w.graphs[i].queued = .Structure
+        }
+        i += 1u64
+    }
+}
+
+/// Schedules a network update on the graph containing `pos`.
+@budget(max_heap_allocs: 0)
+pub fn EdWorld.schedule_update(mut w: EdWorld, pos: BlockCoord, kind: ChangeType) {
+    if w.find_graph(pos) is .Some(gi) {
+        w.graphs[gi].queued = change_max(w.graphs[gi].queued, kind)
+    }
+}
+
+/// Updates loaded state for all drawers in chunk `(dim, cx, cz)` and notifies caches.
+pub fn EdWorld.set_chunk_loaded(mut w: EdWorld, dim: i32, cx: i32, cz: i32, loaded: bool) {
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        let p: BlockCoord = w.drawers[i].pos
+        if p.dim == dim && (p.x >> 4i32) == cx && (p.z >> 4i32) == cz {
+            if w.drawers[i].loaded != loaded {
+                w.drawers[i].loaded = loaded
+                if w.find_graph(p) is .Some(gi) {
+                    w.graphs[gi].simple_valid = false
+                    if w.graphs[gi].mode == .Smart {
+                        if !loaded {
+                            vec_parts_remove_pos(mut w.graphs[gi].cached_parts, p)
+                            let _ = vec_coord_remove(mut w.graphs[gi].smart_cached, p)
+                            vec_coord_push_unique(mut w.graphs[gi].smart_missing, p)
+                        } else {
+                            vec_coord_push_unique(mut w.graphs[gi].smart_missing, p)
+                        }
+                    }
+                    w.graphs[gi].queued = change_max(w.graphs[gi].queued, .Content)
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn nw_append_drawer_parts(d: DrawerNode, mut out: Vec<NetPartRef>) {
+    if !d.loaded { return }
+    if d.is_compacting() {
+        out.push(NetPartRef { pos: d.pos, slot: 0u8, is_compacting: true, prio: d.comp.priority_key() })
+        return
+    }
+    let n: u64 = d.std_slot_count().to_u64()
+    let s: u64 = 0u64
+    while s < n {
+        out.push(NetPartRef { pos: d.pos, slot: s.to_u8(), is_compacting: false, prio: d.slots[s].priority_key() })
+        s += 1u64
+    }
+}
+
+priv fn nw_refresh_and_sort_parts(w: EdWorld, mut parts: Vec<NetPartRef>) {
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if pr.is_compacting && d.is_compacting() {
+                parts[i].prio = d.comp.priority_key()
+            } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                parts[i].prio = d.slots[pr.slot.to_u64()].priority_key()
+            }
+        }
+        i += 1u64
+    }
+    parts.sort_by(part_cmp)
+}
+
+priv fn nw_build_all_parts(w: EdWorld, gi: u64) -> Vec<NetPartRef> {
+    let out: Vec<NetPartRef> = Vec.new<NetPartRef>()
+    let i: u64 = 0u64
+    while i < w.graphs[gi].nodes.len() {
+        let p: BlockCoord = w.graphs[gi].nodes[i]
+        if w.find_drawer(p) is .Some(di) {
+            nw_append_drawer_parts(w.drawers[di], mut out)
+        }
+        i += 1u64
+    }
+    out.sort_by(part_cmp)
+    out
+}
+
+priv fn nw_clone_parts(src: Vec<NetPartRef>) -> Vec<NetPartRef> {
+    let out: Vec<NetPartRef> = Vec.with_capacity<NetPartRef>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() { out.push(src[i]); i += 1u64 }
+    out
+}
+
+priv fn nw_smart_update(mut w: EdWorld, gi: u64) {
+    if w.graphs[gi].smart_missing.is_empty() { return }
+    let missing: Vec<BlockCoord> = std.mem.take<Vec<BlockCoord>>(mut w.graphs[gi].smart_missing)
+    let still_missing: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    let i: u64 = 0u64
+    while i < missing.len() {
+        let p: BlockCoord = missing[i]
+        if w.find_drawer(p) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            vec_parts_remove_pos(mut w.graphs[gi].cached_parts, p)
+            if d.loaded {
+                nw_append_drawer_parts(d, mut w.graphs[gi].cached_parts)
+                vec_coord_push_unique(mut w.graphs[gi].smart_cached, p)
+            } else {
+                let _ = vec_coord_remove(mut w.graphs[gi].smart_cached, p)
+                still_missing.push(p)
+            }
+        }
+        i += 1u64
+    }
+    w.graphs[gi].smart_missing = move still_missing
+    let parts: Vec<NetPartRef> = std.mem.take<Vec<NetPartRef>>(mut w.graphs[gi].cached_parts)
+    nw_refresh_and_sort_parts(w, mut parts)
+    w.graphs[gi].cached_parts = move parts
+}
+
+priv fn nw_resort_graph_cache(mut w: EdWorld, gi: u64) {
+    let m: CachingMode = w.graphs[gi].mode
+    if (m == .Simple && w.graphs[gi].simple_valid) || m == .Smart {
+        let parts: Vec<NetPartRef> = std.mem.take<Vec<NetPartRef>>(mut w.graphs[gi].cached_parts)
+        nw_refresh_and_sort_parts(w, mut parts)
+        w.graphs[gi].cached_parts = move parts
+    }
+}
+
+/// Returns a snapshot of the priority-sorted storage parts in the graph at `pos`,
+/// honoring the configured `CachingMode`. Never includes `ShadowDrawer`s.
+pub fn EdWorld.get_network_parts(mut w: EdWorld, pos: BlockCoord) -> Vec<NetPartRef> {
+    let .Some(gi) = w.find_graph(pos) else { return Vec.new<NetPartRef>() }
+    match w.graphs[gi].mode {
+        .None => nw_build_all_parts(w, gi),
+        .Simple => {
+            if !w.graphs[gi].simple_valid {
+                let built: Vec<NetPartRef> = nw_build_all_parts(w, gi)
+                w.graphs[gi].cached_parts = move built
+                w.graphs[gi].simple_valid = true
+            }
+            nw_clone_parts(w.graphs[gi].cached_parts)
+        }
+        .Smart => {
+            nw_smart_update(mut w, gi)
+            nw_clone_parts(w.graphs[gi].cached_parts)
+        }
+    }
+}
+
+/// Returns `true` when any storage view in the network at `pos` holds/matches `item`.
+pub fn EdWorld.network_contains_item(mut w: EdWorld, pos: BlockCoord, item: ItemKey) -> bool {
+    if item.is_blank() { return false }
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if d.loaded {
+                if pr.is_compacting && d.is_compacting() {
+                    if d.comp.find_tier(item).is_some() { return true }
+                } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                    if d.slots[pr.slot.to_u64()].item == item { return true }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Inserts `stack` into the network at `pos` in exact `DrawerStorage.compareTo` order.
+pub fn EdWorld.network_insert(
+    mut w: EdWorld,
+    pos: BlockCoord,
+    stack: EdStack,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+    cm: CompressionManager,
+    ic: ItemCatalog,
+) -> InsertOutcome {
+    if stack.is_empty() || !can_store { return InsertOutcome.zero() }
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let rem: i64 = stack.count
+    let acc: i64 = 0i64
+    let stored: i64 = 0i64
+    let voided: i64 = 0i64
+    let any_sort: bool = false
+    let i: u64 = 0u64
+    while i < parts.len() && rem > 0i64 {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if d.loaded {
+                let offer: EdStack = EdStack.of_key(stack.key, stack.max_stack, rem)
+                let r: InsertOutcome = if pr.is_compacting && d.is_compacting() {
+                    d.comp.insert_any(offer, false, can_store, simulate, cfg, cm, ic)
+                } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                    let sr: InsertOutcome = d.slots[pr.slot.to_u64()].insert(offer, d.std_slot_count(), false, can_store, simulate, cfg)
+                    if !simulate && sr.sorting_changed { d.sort_slots() }
+                    sr
+                } else {
+                    InsertOutcome.zero()
+                }
+                if r.accepted > 0i64 {
+                    if !simulate {
+                        w.drawers[di] = d
+                    }
+                    acc = sat_add_i64(acc, r.accepted)
+                    stored = sat_add_i64(stored, r.stored_base)
+                    voided = sat_add_i64(voided, r.voided_base)
+                    if r.sorting_changed { any_sort = true }
+                    rem -= r.accepted
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !simulate && acc > 0i64 {
+        if any_sort {
+            if w.find_graph(pos) is .Some(gi) { nw_resort_graph_cache(mut w, gi) }
+        }
+        w.schedule_update(pos, if any_sort { .Content } else { .Count })
+        w.revision += 1u64
+    }
+    InsertOutcome { accepted: acc, stored_base: stored, voided_base: voided, sorting_changed: any_sort }
+}
+
+/// Extracts up to `max_amount` of `item` from the network at `pos`.
+pub fn EdWorld.network_extract(
+    mut w: EdWorld,
+    pos: BlockCoord,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    if item.is_blank() || max_amount <= 0i64 { return ExtractOutcome.zero() }
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let rem: i64 = max_amount
+    let got: i64 = 0i64
+    let real: i64 = 0i64
+    let any_sort: bool = false
+    let i: u64 = 0u64
+    while i < parts.len() && rem > 0i64 {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if d.loaded {
+                let r: ExtractOutcome = if pr.is_compacting && d.is_compacting() {
+                    d.comp.extract_any(item, rem, simulate)
+                } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                    let sr: ExtractOutcome = d.slots[pr.slot.to_u64()].extract(item, rem, simulate)
+                    if !simulate && sr.sorting_changed { d.sort_slots() }
+                    sr
+                } else {
+                    ExtractOutcome.zero()
+                }
+                if r.extracted > 0i64 {
+                    if !simulate && r.real_removed > 0i64 {
+                        w.drawers[di] = d
+                    }
+                    got = sat_add_i64(got, r.extracted)
+                    real = sat_add_i64(real, r.real_removed)
+                    if r.sorting_changed { any_sort = true }
+                    rem -= r.extracted
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !simulate && real > 0i64 {
+        if any_sort {
+            if w.find_graph(pos) is .Some(gi) { nw_resort_graph_cache(mut w, gi) }
+        }
+        w.schedule_update(pos, if any_sort { .Content } else { .Count })
+        w.revision += 1u64
+    }
+    ExtractOutcome { extracted: got, real_removed: real, sorting_changed: any_sort }
+}
+
+/// Inserts `stack` through the `ShadowDrawer` at `pos` (strictly filtered to `shadow.item`).
+pub fn EdWorld.shadow_insert(
+    mut w: EdWorld,
+    pos: BlockCoord,
+    stack: EdStack,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+    cm: CompressionManager,
+    ic: ItemCatalog,
+) -> InsertOutcome {
+    let .Some(si) = w.find_shadow(pos) else { return InsertOutcome.zero() }
+    let filter: ItemKey = w.shadows[si].item
+    if filter.is_blank() || stack.key != filter { return InsertOutcome.zero() }
+    w.network_insert(pos, stack, can_store, simulate, cfg, cm, ic)
+}
+
+/// Extracts `item` through the `ShadowDrawer` at `pos` (strictly filtered to `shadow.item`).
+pub fn EdWorld.shadow_extract(
+    mut w: EdWorld,
+    pos: BlockCoord,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    let .Some(si) = w.find_shadow(pos) else { return ExtractOutcome.zero() }
+    let filter: ItemKey = w.shadows[si].item
+    if filter.is_blank() || item != filter { return ExtractOutcome.zero() }
+    w.network_extract(pos, item, max_amount, simulate)
+}
+
+/// Recalculates `count_cache` for the `ShadowDrawer` at `pos` (returns `true` if changed).
+/// Checks item equality before `duping` so an unrelated duping drawer never fakes infinity.
+pub fn EdWorld.recalculate_shadow(mut w: EdWorld, pos: BlockCoord) -> bool {
+    let .Some(si) = w.find_shadow(pos) else { return false }
+    let filter: ItemKey = w.shadows[si].item
+    let prev: i64 = w.shadows[si].count_cache
+    if filter.is_blank() {
+        w.shadows[si].count_cache = 0i64
+        return prev != 0i64
+    }
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if d.loaded {
+                if pr.is_compacting && d.is_compacting() {
+                    if d.comp.find_tier(filter) is .Some(ti) {
+                        if d.comp.settings.duping {
+                            total = ED_INFINITE_MARKER
+                            break
+                        }
+                        total = sat_add_i64(total, d.comp.slot_true_amount(ti))
+                    }
+                } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                    let sl: DrawerSlot = d.slots[pr.slot.to_u64()]
+                    if sl.item == filter {
+                        if sl.settings.duping {
+                            total = ED_INFINITE_MARKER
+                            break
+                        }
+                        total = sat_add_i64(total, sl.amount)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if w.find_shadow(pos) is .Some(si2) {
+        w.shadows[si2].count_cache = total
+    }
+    prev != total
+}
+
+/// Computes the `0..=15` analog comparator signal for the `AccessPoint` at `pos`.
+pub fn EdWorld.access_point_comparator(mut w: EdWorld, pos: BlockCoord, cfg: EdConfig) -> u8 {
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let acc: RedstoneAccum = RedstoneAccum.new()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            if d.loaded {
+                if pr.is_compacting && d.is_compacting() {
+                    let n: u64 = if d.comp.base_item.is_blank() { 3u64 } else { d.comp.active_count.to_u64() }
+                    let t: u64 = 0u64
+                    while t < n && t < ED_COMP_SLOTS {
+                        acc.add(d.comp.slot_reported_amount(t), d.comp.slot_capacity(t, cfg))
+                        t += 1u64
+                    }
+                } else if !pr.is_compacting && !d.is_compacting() && pr.slot < d.std_slot_count() {
+                    let sl: DrawerSlot = d.slots[pr.slot.to_u64()]
+                    acc.add(sl.reported_amount(), sl.capacity(d.std_slot_count(), cfg))
+                }
+            }
+        }
+        i += 1u64
+    }
+    acc.finish()
+}
+
+/// Modifier toggle kind applied via `AccessPointBlock` or `StorageDrawerBlock`.
+@derive(Copy, Eq)
+pub enum ToggleKind {
+    /// Toggle `locked`.
+    Lock
+    /// Toggle `voiding`.
+    Void
+    /// Toggle `hidden` (also affects connected `ShadowDrawer`s on `AccessPoint`).
+    Hide
+    /// Toggle `duping`.
+    Duping
+}
+
+/// Applies upstream's majority-vote (`sum <= 0 -> true`) toggle across the network at `pos`.
+/// Returns `true` when at least one storage (or shadow drawer for `Hide`) was affected.
+pub fn EdWorld.access_point_toggle(mut w: EdWorld, pos: BlockCoord, kind: ToggleKind) -> bool {
+    let parts: Vec<NetPartRef> = w.get_network_parts(pos)
+    let shadow_coords: Vec<BlockCoord> = Vec.new<BlockCoord>()
+    if kind == .Hide {
+        if w.find_graph(pos) is .Some(gi) {
+            let ni: u64 = 0u64
+            while ni < w.graphs[gi].nodes.len() {
+                let nc: BlockCoord = w.graphs[gi].nodes[ni]
+                if w.find_shadow(nc).is_some() { shadow_coords.push(nc) }
+                ni += 1u64
+            }
+        }
+    }
+    if parts.is_empty() && shadow_coords.is_empty() { return false }
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let pr: NetPartRef = parts[i]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            let d: DrawerNode = w.drawers[di]
+            let ms: ModifierSettings = if pr.is_compacting { d.comp.settings } else { d.slots[pr.slot.to_u64()].settings }
+            let cur: bool = match kind {
+                .Lock => ms.locked,
+                .Void => ms.voiding,
+                .Hide => ms.hidden,
+                .Duping => ms.duping,
+            }
+            sum += if cur { 1i64 } else { -1i64 }
+        }
+        i += 1u64
+    }
+    let si: u64 = 0u64
+    while si < shadow_coords.len() {
+        if w.find_shadow(shadow_coords[si]) is .Some(idx) {
+            sum += if w.shadows[idx].hidden { 1i64 } else { -1i64 }
+        }
+        si += 1u64
+    }
+    let next_val: bool = sum <= 0i64
+    let j: u64 = 0u64
+    while j < parts.len() {
+        let pr: NetPartRef = parts[j]
+        if w.find_drawer(pr.pos) is .Some(di) {
+            if pr.is_compacting {
+                match kind {
+                    .Lock => w.drawers[di].comp.set_locked(next_val),
+                    .Void => { w.drawers[di].comp.settings.voiding = next_val },
+                    .Hide => { w.drawers[di].comp.settings.hidden = next_val },
+                    .Duping => { w.drawers[di].comp.settings.duping = next_val },
+                }
+            } else if pr.slot < w.drawers[di].std_slot_count() {
+                let su: u64 = pr.slot.to_u64()
+                match kind {
+                    .Lock => w.drawers[di].slots[su].set_locked(next_val),
+                    .Void => { w.drawers[di].slots[su].settings.voiding = next_val },
+                    .Hide => { w.drawers[di].slots[su].settings.hidden = next_val },
+                    .Duping => { w.drawers[di].slots[su].settings.duping = next_val },
+                }
+                w.drawers[di].sort_slots()
+            }
+        }
+        j += 1u64
+    }
+    let sj: u64 = 0u64
+    while sj < shadow_coords.len() {
+        if w.find_shadow(shadow_coords[sj]) is .Some(idx) {
+            w.shadows[idx].hidden = next_val
+        }
+        sj += 1u64
+    }
+    let sort_chg: bool = kind == .Lock || kind == .Void
+    if sort_chg {
+        if w.find_graph(pos) is .Some(gi) { nw_resort_graph_cache(mut w, gi) }
+    }
+    w.schedule_update(pos, if sort_chg { .Content } else { .Count })
+    w.revision += 1u64
+    true
+}
+
+/// Processes all queued graph updates (matching `UpdateHandler.onTick`).
+/// Returns `true` if any graph had a queued update.
+pub fn EdWorld.tick_updates(mut w: EdWorld) -> bool {
+    let any: bool = false
+    let gi: u64 = 0u64
+    while gi < w.graphs.len() {
+        let q: ChangeType = w.graphs[gi].queued
+        if q == .None { gi += 1u64; continue }
+        any = true
+        w.graphs[gi].queued = .None
+        if q == .Content {
+            nw_resort_graph_cache(mut w, gi)
+        }
+        // Snapshot shadow drawer coords in this graph to recalculate.
+        let s_coords: Vec<BlockCoord> = Vec.new<BlockCoord>()
+        let ni: u64 = 0u64
+        while ni < w.graphs[gi].nodes.len() {
+            let nc: BlockCoord = w.graphs[gi].nodes[ni]
+            if w.find_shadow(nc).is_some() { s_coords.push(nc) }
+            ni += 1u64
+        }
+        let si: u64 = 0u64
+        while si < s_coords.len() {
+            let _ = w.recalculate_shadow(s_coords[si])
+            si += 1u64
+        }
+        gi += 1u64
+    }
+    any
+}
+
+/// Returns `/drawercache <pos> print` lines.
+pub fn EdWorld.cache_debug_print(w: EdWorld, pos: BlockCoord) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(gi) = w.find_graph(pos) else {
+        out.push("§cNo graph found".clone())
+        return out
+    }
+    match w.graphs[gi].mode {
+        .None => {
+            out.push("§e§lNo-Op Storage Cache Debug Info".clone())
+        }
+        .Simple => {
+            out.push("§e§lSimple Storage Cache Debug Info".clone())
+            let cv: str = if w.graphs[gi].simple_valid { "true".clone() } else { "false".clone() }
+            out.push("  Cached: ${cv}")
+        }
+        .Smart => {
+            let un: u64 = w.graphs[gi].smart_missing.len()
+            let cn: u64 = w.graphs[gi].smart_cached.len()
+            let sn: u64 = w.graphs[gi].cached_parts.len()
+            out.push("§e§lSmart Storage Cache Debug Info".clone())
+            out.push("  ${un} uncached positions")
+            out.push("  ${cn} cached positions")
+            out.push("  ${sn} storages")
+            let ni: u64 = 0u64
+            while ni < w.graphs[gi].nodes.len() {
+                let nc: BlockCoord = w.graphs[gi].nodes[ni]
+                if w.find_drawer(nc).is_some() {
+                    let ss: str = nc.short_str()
+                    out.push("§e${ss}")
+                    let valid: bool = false
+                    if vec_coord_find(w.graphs[gi].smart_missing, nc).is_some() {
+                        out.push("§c  Not cached".clone())
+                        valid = true
+                    }
+                    if vec_coord_find(w.graphs[gi].smart_cached, nc).is_some() {
+                        let cnt: u64 = nw_count_parts_at(w.graphs[gi].cached_parts, nc)
+                        out.push("§a  Cached: ${cnt} storage(s)")
+                        valid = true
+                    }
+                    if !valid {
+                        out.push("§4  Missing from cache".clone())
+                    }
+                }
+                ni += 1u64
+            }
+        }
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn nw_count_parts_at(parts: Vec<NetPartRef>, pos: BlockCoord) -> u64 {
+    let c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if parts[i].pos == pos { c += 1u64 }
+        i += 1u64
+    }
+    c
+}
+
+/// Returns `/drawercache <pos> check` lines and success flag.
+pub fn EdWorld.cache_debug_check(w: EdWorld, pos: BlockCoord) -> (Vec<str>, bool) {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(gi) = w.find_graph(pos) else {
+        out.push("§cNo graph found".clone())
+        return (out, false)
+    }
+    let ni: u64 = 0u64
+    while ni < w.graphs[gi].nodes.len() {
+        let nc: BlockCoord = w.graphs[gi].nodes[ni]
+        if w.find_drawer(nc).is_some() {
+            let ss: str = nc.short_str()
+            let detail: str = match w.graphs[gi].mode {
+                .Smart => if vec_coord_find(w.graphs[gi].smart_missing, nc).is_some() {
+                    "§aNot cached".clone()
+                } else if vec_coord_find(w.graphs[gi].smart_cached, nc).is_some() {
+                    let cnt: u64 = nw_count_parts_at(w.graphs[gi].cached_parts, nc)
+                    "§aCached: ${cnt} storage(s)"
+                } else {
+                    "§cMissing from cache".clone()
+                },
+                _ => "§f-".clone(),
+            }
+            out.push("§eNode at ${ss}: ${detail}")
+        }
+        ni += 1u64
+    }
+    out.push("§aChecked cache".clone())
+    (out, true)
+}
+
+/// Runs `/drawercache <pos> update [force]`. Returns `true` if a graph existed at `pos`.
+pub fn EdWorld.cache_update(mut w: EdWorld, pos: BlockCoord, force: bool) -> bool {
+    let .Some(gi) = w.find_graph(pos) else { return false }
+    match w.graphs[gi].mode {
+        .None => {}
+        .Simple => {
+            let built: Vec<NetPartRef> = nw_build_all_parts(w, gi)
+            w.graphs[gi].cached_parts = move built
+            w.graphs[gi].simple_valid = true
+        }
+        .Smart => {
+            if force {
+                w.graphs[gi].cached_parts.clear()
+                w.graphs[gi].smart_cached.clear()
+                w.graphs[gi].smart_missing.clear()
+                let i: u64 = 0u64
+                while i < w.graphs[gi].nodes.len() {
+                    let nc: BlockCoord = w.graphs[gi].nodes[i]
+                    w.graphs[gi].smart_missing.push(nc)
+                    i += 1u64
+                }
+            }
+            nw_smart_update(mut w, gi)
+        }
+    }
+    true
+}

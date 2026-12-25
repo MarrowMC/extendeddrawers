@@ -1,0 +1,339 @@
+namespace extendeddrawers
+
+// Network graph tests: cycles/loops, multi-access-point, split/merge,
+// `None`/`Simple`/`Smart` cache equivalence, chunk unload/reload,
+// `ShadowDrawer` isolation & infinity, majority-vote toggles, `/drawercache`,
+// and a 2,000-step seeded randomized conservation fuzz test.
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn xorshift64(mut s: u64) -> u64 {
+    let x: u64 = s
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    s = x
+    x
+}
+
+priv fn make_iron_cm() -> (CompressionManager, ItemKey, ItemKey, ItemKey) {
+    let cm: CompressionManager = CompressionManager.new()
+    let nug: ItemKey = ItemKey.new(content.id_hash_full("minecraft:iron_nugget"), 0u32)
+    let ing: ItemKey = ItemKey.new(content.id_hash_full("minecraft:iron_ingot"), 0u32)
+    let blk: ItemKey = ItemKey.new(content.id_hash_full("minecraft:iron_block"), 0u32)
+    let steps: Vec<CompressionStep> = Vec.new<CompressionStep>()
+    steps.push(CompressionStep { item: nug, size: 1i64 })
+    steps.push(CompressionStep { item: ing, size: 9i64 })
+    steps.push(CompressionStep { item: blk, size: 81i64 })
+    cm.add_ladder(CompressionLadder { steps: move steps })
+    (move cm, nug, ing, blk)
+}
+
+test "ed_network_cycles_split_merge_shadow_and_caching_modes" {
+    let modes: [CachingMode; 3] = [.None, .Simple, .Smart]
+    let mi: u64 = 0u64
+    while mi < 3u64 {
+        let mode: CachingMode = modes[mi]
+        mi += 1u64
+        let cfg: EdConfig = EdConfig.defaults()
+        cfg.caching_mode = mode
+        let ic: ItemCatalog = ItemCatalog.new()
+        let (cm, nug, ing, blk): (CompressionManager, ItemKey, ItemKey, ItemKey) = make_iron_cm()
+        let dia: ItemKey = ItemKey.new(content.id_hash_full("minecraft:diamond"), 0u32)
+        let cob: ItemKey = ItemKey.new(content.id_hash_full("minecraft:cobblestone"), 0u32)
+
+        let w: EdWorld = EdWorld.new()
+        // Build a 2x2 cycle + 2 access points + shadow drawer + connector bridge to a compacting drawer.
+        let p_ap1: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+        let p_d1: BlockCoord = BlockCoord.new(0i32, 1i32, 64i32, 0i32)
+        let p_d2: BlockCoord = BlockCoord.new(0i32, 1i32, 64i32, 1i32)
+        let p_c1: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 1i32)
+        let p_bridge: BlockCoord = BlockCoord.new(0i32, 2i32, 64i32, 0i32)
+        let p_comp: BlockCoord = BlockCoord.new(0i32, 3i32, 64i32, 0i32)
+        let p_sh: BlockCoord = BlockCoord.new(0i32, 4i32, 64i32, 0i32)
+        let p_ap2: BlockCoord = BlockCoord.new(0i32, 3i32, 64i32, 1i32)
+
+        w.put_access_point(p_ap1, mode)
+        w.put_drawer(DrawerNode.new(p_d1, .SingleDrawer, content.FACE_SOUTH, ATTACH_WALL), mode)
+        w.put_drawer(DrawerNode.new(p_d2, .DoubleDrawer, content.FACE_SOUTH, ATTACH_WALL), mode)
+        w.put_connector(p_c1, mode)
+        w.put_drawer(DrawerNode.new(p_comp, .CompactingDrawer, content.FACE_SOUTH, ATTACH_WALL), mode)
+        let sh: ShadowDrawerNode = ShadowDrawerNode.new(p_sh, content.FACE_SOUTH, ATTACH_WALL)
+        sh.item = dia
+        w.put_shadow(sh, mode)
+        w.put_access_point(p_ap2, mode)
+        assert w.graphs.len() == 2u64
+
+        // Merge with bridge connector.
+        w.put_connector(p_bridge, mode)
+        assert w.graphs.len() == 1u64
+
+        // Lock d1 with diamonds and insert via ap2; must prefer locked non-blank d1!
+        let .Some(di1) = w.find_drawer(p_d1) else { assert false; return }
+        w.drawers[di1].slots[0u64].item = dia
+        w.drawers[di1].slots[0u64].set_locked(true)
+        w.schedule_update(p_d1, .Content)
+        let _ = w.tick_updates()
+
+        let ins: InsertOutcome = w.network_insert(p_ap2, EdStack.of_key(dia, 64u16, 50i64), true, false, cfg, cm, ic)
+        assert ins.accepted == 50i64
+        let _ = w.tick_updates()
+        let .Some(si) = w.find_shadow(p_sh) else { assert false; return }
+        assert w.shadows[si].count_cache == 50i64
+
+        // ShadowDrawer rejects non-matching items and never double-counts.
+        assert w.shadow_insert(p_sh, EdStack.of_key(cob, 64u16, 10i64), true, false, cfg, cm, ic).accepted == 0i64
+        assert w.shadow_insert(p_sh, EdStack.of_key(dia, 64u16, 14i64), true, false, cfg, cm, ic).accepted == 14i64
+        assert w.shadow_extract(p_sh, dia, 4i64, false).extracted == 4i64
+        let _ = w.tick_updates()
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].count_cache == 60i64
+
+        // Unrelated duping cobblestone drawer must NOT make diamond shadow drawer show infinity!
+        let .Some(di2) = w.find_drawer(p_d2) else { assert false; return }
+        w.drawers[di2].slots[0u64].item = cob
+        w.drawers[di2].slots[0u64].settings.duping = true
+        let _ = w.recalculate_shadow(p_sh)
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].count_cache == 60i64
+
+        // Breaking one edge of the 2x2 cycle does NOT split the graph.
+        assert w.remove_any(p_c1, mode)
+        assert w.graphs.len() == 1u64
+
+        // Breaking the bridge splits into 2 graphs; shadow drawer on right side drops to 0!
+        assert w.remove_any(p_bridge, mode)
+        assert w.graphs.len() == 2u64
+        let _ = w.tick_updates()
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].count_cache == 0i64
+        assert w.shadow_extract(p_sh, dia, 1i64, false).extracted == 0i64
+
+        // Re-bridge and check compacting + majority-vote toggleHide (includes shadow drawer!).
+        w.put_connector(p_bridge, mode)
+        let _ = w.tick_updates()
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].count_cache == 60i64
+        assert w.access_point_toggle(p_ap1, .Hide)
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].hidden
+        assert w.access_point_toggle(p_ap1, .Hide)
+        assert !w.shadows[w.find_shadow(p_sh) ?? 0u64].hidden
+
+        // Chunk unload hides d1 from network without losing its items; reload restores it.
+        w.set_chunk_loaded(0i32, 0i32, 0i32, false)
+        let _ = w.tick_updates()
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].count_cache == 0i64
+        w.set_chunk_loaded(0i32, 0i32, 0i32, true)
+        let _ = w.tick_updates()
+        assert w.shadows[w.find_shadow(p_sh) ?? 0u64].count_cache == 60i64
+
+        // /drawercache debug print/check/update/force.
+        assert !w.cache_debug_print(p_ap1).is_empty()
+        let (_cl, ok_c): (Vec<str>, bool) = w.cache_debug_check(p_ap1)
+        assert ok_c
+        assert w.cache_update(p_ap1, true)
+        let _ = (nug, ing, blk)
+    }
+}
+
+priv fn total_iron_nuggets(w: EdWorld, nug: ItemKey, ing: ItemKey, blk: ItemKey) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        let d: DrawerNode = w.drawers[i]
+        if d.is_compacting() {
+            if d.comp.base_item == nug { sum += d.comp.amount }
+        } else {
+            let s: u64 = 0u64
+            while s < d.std_slot_count().to_u64() {
+                let sl: DrawerSlot = d.slots[s]
+                if sl.item == nug { sum += sl.amount }
+                else if sl.item == ing { sum += sl.amount * 9i64 }
+                else if sl.item == blk { sum += sl.amount * 81i64 }
+                s += 1u64
+            }
+        }
+        i += 1u64
+    }
+    sum
+}
+
+priv fn total_item(w: EdWorld, k: ItemKey) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < w.drawers.len() {
+        let d: DrawerNode = w.drawers[i]
+        if d.is_compacting() {
+            if d.comp.base_item == k { sum += d.comp.amount }
+        } else {
+            let s: u64 = 0u64
+            while s < d.std_slot_count().to_u64() {
+                if d.slots[s].item == k { sum += d.slots[s].amount }
+                s += 1u64
+            }
+        }
+        i += 1u64
+    }
+    sum
+}
+
+test "ed_2000_step_randomized_conservation_fuzz" {
+    let cfg: EdConfig = EdConfig.defaults()
+    cfg.drawer_capacity = 128i64
+    cfg.compacting_capacity = 16i64
+    cfg.block_upgrade_removals_with_overflow = false
+    cfg.caching_mode = .Smart
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let (cm, nug, ing, blk): (CompressionManager, ItemKey, ItemKey, ItemKey) = make_iron_cm()
+    let dia: ItemKey = ItemKey.new(content.id_hash_full("minecraft:diamond"), 0u32)
+    let dia_meta: ItemKey = ItemKey.new(content.id_hash_full("minecraft:diamond"), 77u32)
+
+    let w: EdWorld = EdWorld.new()
+    let p_s: BlockCoord = BlockCoord.new(0i32, 0i32, 64i32, 0i32)
+    let p_q: BlockCoord = BlockCoord.new(0i32, 1i32, 64i32, 0i32)
+    let p_ap: BlockCoord = BlockCoord.new(0i32, 2i32, 64i32, 0i32)
+    let p_br: BlockCoord = BlockCoord.new(0i32, 3i32, 64i32, 0i32)
+    let p_cp: BlockCoord = BlockCoord.new(0i32, 4i32, 64i32, 0i32)
+    let p_sh: BlockCoord = BlockCoord.new(0i32, 5i32, 64i32, 0i32)
+    w.put_drawer(DrawerNode.new(p_s, .SingleDrawer, content.FACE_SOUTH, ATTACH_WALL), .Smart)
+    w.put_drawer(DrawerNode.new(p_q, .QuadDrawer, content.FACE_SOUTH, ATTACH_WALL), .Smart)
+    w.put_access_point(p_ap, .Smart)
+    w.put_connector(p_br, .Smart)
+    w.put_drawer(DrawerNode.new(p_cp, .CompactingDrawer, content.FACE_SOUTH, ATTACH_WALL), .Smart)
+    let sh: ShadowDrawerNode = ShadowDrawerNode.new(p_sh, content.FACE_SOUTH, ATTACH_WALL)
+    sh.item = ing
+    w.put_shadow(sh, .Smart)
+    let bridge_present: bool = true
+
+    // Exact ledger in base units: iron (nuggets), dia, dia_meta.
+    let ledger_iron: i64 = 0i64
+    let ledger_dia: i64 = 0i64
+    let ledger_diam: i64 = 0i64
+
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let step: u64 = 0u64
+    while step < 2000u64 {
+        step += 1u64
+        let op: u64 = xorshift64(mut rng) % 10u64
+        let pick: u64 = xorshift64(mut rng) % 5u64
+        let (key, unit): (ItemKey, i64) = match pick {
+            0u64 => (nug, 1i64),
+            1u64 => (ing, 9i64),
+            2u64 => (blk, 81i64),
+            3u64 => (dia, 1i64),
+            _ => (dia_meta, 1i64),
+        }
+        let amt: i64 = ((xorshift64(mut rng) % 64u64) + 1u64).to_i64()
+        let is_iron: bool = pick < 3u64
+        let target: BlockCoord = match xorshift64(mut rng) % 5u64 {
+            0u64 => p_s,
+            1u64 => p_q,
+            2u64 => p_ap,
+            3u64 => p_cp,
+            _ => p_sh,
+        }
+
+        if op < 3u64 {
+            // Insert (verify simulate leaves state unchanged and matches commit!).
+            let sim_r: InsertOutcome = ed_port_insert(mut w, target, marrow.PORT_IO_SLOT_ANY, EdStack.of_key(key, 64u16, amt), true, true, cfg, cm, ic)
+            assert total_iron_nuggets(w, nug, ing, blk) == ledger_iron
+            assert total_item(w, dia) == ledger_dia
+            assert total_item(w, dia_meta) == ledger_diam
+            let r: InsertOutcome = ed_port_insert(mut w, target, marrow.PORT_IO_SLOT_ANY, EdStack.of_key(key, 64u16, amt), true, false, cfg, cm, ic)
+            assert r.accepted == sim_r.accepted
+            // Note: for standard drawer storing ing/blk, stored_base is in `key` units, while
+            // for compacting drawer it's in `nug` units; verify exact delta <= accepted * unit!
+            if is_iron {
+                let after: i64 = total_iron_nuggets(w, nug, ing, blk)
+                let delta: i64 = after - ledger_iron
+                assert delta >= 0i64 && delta <= r.accepted * unit
+                if r.voided_base == 0i64 { assert delta == r.accepted * unit }
+                ledger_iron = after
+            } else if pick == 3u64 {
+                assert r.stored_base + r.voided_base == r.accepted
+                ledger_dia += r.stored_base
+            } else {
+                assert r.stored_base + r.voided_base == r.accepted
+                ledger_diam += r.stored_base
+            }
+        } else if op < 6u64 {
+            // Extract (verify simulate matches commit and real_removed is exact!).
+            let sim_e: ExtractOutcome = ed_port_extract(mut w, target, marrow.PORT_IO_SLOT_ANY, key, amt, true)
+            assert total_iron_nuggets(w, nug, ing, blk) == ledger_iron
+            let e: ExtractOutcome = ed_port_extract(mut w, target, marrow.PORT_IO_SLOT_ANY, key, amt, false)
+            assert e.extracted == sim_e.extracted && e.real_removed == sim_e.real_removed
+            assert e.real_removed <= e.extracted
+            if is_iron { ledger_iron -= e.real_removed * unit }
+            else if pick == 3u64 { ledger_dia -= e.real_removed }
+            else { ledger_diam -= e.real_removed }
+        } else if op == 6u64 {
+            // Toggle lock/void/duping on a drawer.
+            let dp: BlockCoord = match xorshift64(mut rng) % 3u64 { 0u64 => p_s, 1u64 => p_q, _ => p_cp }
+            if w.find_drawer(dp) is .Some(di) {
+                let which: u64 = xorshift64(mut rng) % 3u64
+                if w.drawers[di].is_compacting() {
+                    if which == 0u64 { let nv: bool = !w.drawers[di].comp.settings.locked; w.drawers[di].comp.set_locked(nv) }
+                    else if which == 1u64 { w.drawers[di].comp.settings.voiding = !w.drawers[di].comp.settings.voiding }
+                    else { w.drawers[di].comp.settings.duping = !w.drawers[di].comp.settings.duping }
+                } else {
+                    let si: u64 = xorshift64(mut rng) % w.drawers[di].std_slot_count().to_u64()
+                    if which == 0u64 { let nv: bool = !w.drawers[di].slots[si].settings.locked; w.drawers[di].slots[si].set_locked(nv) }
+                    else if which == 1u64 { w.drawers[di].slots[si].settings.voiding = !w.drawers[di].slots[si].settings.voiding }
+                    else { w.drawers[di].slots[si].settings.duping = !w.drawers[di].slots[si].settings.duping }
+                    w.drawers[di].sort_slots()
+                }
+                w.schedule_update(dp, .Content)
+            }
+        } else if op == 7u64 {
+            // Swap limiter or upgrade (accounting for exact ejected excess!).
+            let dp: BlockCoord = match xorshift64(mut rng) % 3u64 { 0u64 => p_s, 1u64 => p_q, _ => p_cp }
+            if w.find_drawer(dp) is .Some(di) {
+                let d: DrawerNode = w.drawers[di]
+                let use_lim: bool = (xorshift64(mut rng) & 1u64) == 0u64
+                let res: ModChangeResult = if use_lim {
+                    let has: bool = (xorshift64(mut rng) % 3u64) != 0u64
+                    let lim: i64 = ((xorshift64(mut rng) % 200u64) + 1u64).to_i64()
+                    if d.is_compacting() { d.comp.change_limiter(has, lim, 0u32, cfg, ids) }
+                    else { d.slots[0u64].change_limiter(has, lim, 0u32, d.std_slot_count(), cfg, ids) }
+                } else {
+                    let tier: UpgradeTier = upgrade_tier_from_u8((xorshift64(mut rng) % 6u64).to_u8()) ?? .None
+                    if d.is_compacting() { d.comp.change_upgrade(tier, 0u32, cfg, ids) }
+                    else { d.slots[0u64].change_upgrade(tier, 0u32, d.std_slot_count(), cfg, ids) }
+                }
+                if res.ok {
+                    if !d.is_compacting() { d.sort_slots() }
+                    w.drawers[di] = d
+                    let ei: u64 = 0u64
+                    while ei < res.excess.len() {
+                        let ex: EdStack = res.excess[ei]
+                        if ex.key == nug { ledger_iron -= ex.count }
+                        else if ex.key == ing { ledger_iron -= ex.count * 9i64 }
+                        else if ex.key == blk { ledger_iron -= ex.count * 81i64 }
+                        else if ex.key == dia { ledger_dia -= ex.count }
+                        else if ex.key == dia_meta { ledger_diam -= ex.count }
+                        ei += 1u64
+                    }
+                    w.schedule_update(dp, .Content)
+                }
+            }
+        } else if op == 8u64 {
+            // Split/merge bridge connector or switch caching mode.
+            if (xorshift64(mut rng) & 1u64) == 0u64 {
+                if bridge_present { let _ = w.remove_any(p_br, cfg.caching_mode); bridge_present = false }
+                else { w.put_connector(p_br, cfg.caching_mode); bridge_present = true }
+            } else {
+                cfg.caching_mode = caching_next(cfg.caching_mode)
+                w.set_caching_mode(cfg.caching_mode)
+            }
+        } else {
+            // Change shadow filter and tick updates.
+            if w.find_shadow(p_sh) is .Some(si) {
+                w.shadows[si].item = if (xorshift64(mut rng) % 4u64) == 0u64 { ItemKey.blank() } else { key }
+            }
+            let _ = w.tick_updates()
+            let _ = w.recalculate_shadow(p_sh)
+        }
+
+        // Strict conservation invariant after EVERY single step.
+        assert total_iron_nuggets(w, nug, ing, blk) == ledger_iron
+        assert total_item(w, dia) == ledger_dia
+        assert total_item(w, dia_meta) == ledger_diam
+    }
+}

@@ -1,0 +1,1209 @@
+namespace extendeddrawers
+
+// Pure, overflow-safe, conservation-verified storage primitives:
+// `ModifierSettings`, `DrawerSlot`, `CompactingStorage`, `DrawerNode`,
+// `ShadowDrawerNode`, `AccessPointNode`, `ConnectorNode`, and comparator math.
+
+/// Outcome of inserting an `EdStack` into a drawer slot, compacting drawer, or network.
+@derive(Copy, Eq)
+pub struct InsertOutcome {
+    /// Total items accepted from the caller (includes voided items when `voiding` is true).
+    pub accepted: i64
+    /// True items (or base-tier units for compacting) physically added to storage.
+    pub stored_base: i64
+    /// Items (or base-tier units for compacting) destroyed by voiding mode.
+    pub voided_base: i64
+    /// True if slot blank/non-blank state changed (triggers priority re-sort).
+    pub sorting_changed: bool
+}
+
+/// Returns a zero `InsertOutcome`.
+@budget(max_heap_allocs: 0)
+pub fn InsertOutcome.zero() -> InsertOutcome {
+    InsertOutcome { accepted: 0i64, stored_base: 0i64, voided_base: 0i64, sorting_changed: false }
+}
+
+/// Outcome of extracting items from a drawer slot, compacting drawer, or network.
+@derive(Copy, Eq)
+pub struct ExtractOutcome {
+    /// Total items returned to the caller (equals `max_amount` when `duping` on a matching slot).
+    pub extracted: i64
+    /// True items (in the extracted tier's units) deducted from backing storage.
+    pub real_removed: i64
+    /// True if slot became blank (triggers priority re-sort).
+    pub sorting_changed: bool
+}
+
+/// Returns a zero `ExtractOutcome`.
+@budget(max_heap_allocs: 0)
+pub fn ExtractOutcome.zero() -> ExtractOutcome {
+    ExtractOutcome { extracted: 0i64, real_removed: 0i64, sorting_changed: false }
+}
+
+/// Failure reason for `change_upgrade` / `change_limiter`.
+@derive(Copy, Eq)
+pub enum ModChangeFail {
+    /// Succeeded.
+    None
+    /// Both old and new modifier were blank (no-op).
+    NoOp
+    /// Blocked because `true_amount > new_capacity` and `blockUpgradeRemovalsWithOverflow` is true.
+    OverflowUpgrade
+    /// Blocked because `true_amount > new_capacity` for a limiter change.
+    OverflowLimiter
+}
+
+/// Result of swapping or removing an upgrade or limiter on a slot or compacting drawer.
+pub struct ModChangeResult {
+    /// True when the modifier changed.
+    pub ok: bool
+    /// Failure reason when `!ok`.
+    pub fail: ModChangeFail
+    /// Previously installed upgrade or limiter stack to return to the player (empty if none).
+    pub returned: EdStack
+    /// Previous limiter limit if `returned` is a limiter (`ED_NO_LIMIT` when unset).
+    pub returned_limiter_limit: i64
+    /// Overflowing stored items ejected when `blockUpgradeRemovalsWithOverflow` is false.
+    pub excess: Vec<EdStack>
+}
+
+/// Constructs a failed `ModChangeResult`.
+pub fn ModChangeResult.failed(reason: ModChangeFail) -> ModChangeResult {
+    ModChangeResult {
+        ok: false,
+        fail: reason,
+        returned: EdStack.empty(),
+        returned_limiter_limit: ED_NO_LIMIT,
+        excess: Vec.new<EdStack>(),
+    }
+}
+
+/// Per-slot (or per-compacting-drawer) modifier flags, upgrade, and limiter.
+@derive(Copy, Eq)
+pub struct ModifierSettings {
+    /// Installed capacity upgrade tier.
+    pub upgrade: UpgradeTier
+    /// Optional `MCP1` `meta_id` on the installed upgrade item (e.g. custom name).
+    pub upgrade_meta: u32
+    /// True when a `Capacity Limiter` item is installed (even if unset).
+    pub has_limiter: bool
+    /// Active limiter cap (`1..=ED_I64_MAX`, or `ED_NO_LIMIT` when unset/absent).
+    pub limiter_limit: i64
+    /// Optional `MCP1` `meta_id` on the installed limiter item.
+    pub limiter_meta: u32
+    /// Lock flag (retains item type at 0; blocks automated insertion into blank slot).
+    pub locked: bool
+    /// Hidden flag (renders `drawer_hidden_overlay` instead of item/count/icons).
+    pub hidden: bool
+    /// Voiding flag (accepts and deletes overflow of matching items).
+    pub voiding: bool
+    /// Duping flag (reports `Long.MAX_VALUE` and yields infinite matching extractions).
+    pub duping: bool
+}
+
+/// Returns default (all-empty/false) `ModifierSettings`.
+@budget(max_heap_allocs: 0)
+pub fn ModifierSettings.empty() -> ModifierSettings {
+    ModifierSettings {
+        upgrade: .None,
+        upgrade_meta: 0u32,
+        has_limiter: false,
+        limiter_limit: ED_NO_LIMIT,
+        limiter_meta: 0u32,
+        locked: false,
+        hidden: false,
+        voiding: false,
+        duping: false,
+    }
+}
+
+/// Returns the effective limiter bound (`ED_NO_LIMIT` when no limiter is installed).
+@budget(max_heap_allocs: 0)
+pub fn ModifierSettings.effective_limit(ms: ModifierSettings) -> i64 {
+    if !ms.has_limiter || ms.limiter_limit <= 0i64 { ED_NO_LIMIT } else { ms.limiter_limit }
+}
+
+/// Returns `true` when any upgrade, limiter, or boolean modifier is set.
+@budget(max_heap_allocs: 0)
+pub fn ModifierSettings.has_any(ms: ModifierSettings) -> bool {
+    ms.upgrade != .None || ms.has_limiter || ms.locked || ms.hidden || ms.voiding || ms.duping
+}
+
+/// Overflow-free `floor(cap * max_stack / 64)` for `stackSizeAffectsCapacity`.
+@budget(max_heap_allocs: 0)
+pub fn scale_cap_by_stack_size(cap: i64, max_stack: u16) -> i64 {
+    if cap <= 0i64 { return 0i64 }
+    let ms: i64 = if max_stack == 0u16 { 64i64 } else { max_stack.to_i64() }
+    if ms == 64i64 { return cap }
+    let q: i64 = cap / 64i64
+    let r: i64 = cap % 64i64
+    sat_add_i64(sat_mul_i64(q, ms), (r * ms) / 64i64)
+}
+
+/// Exact upstream `DrawerStorage.compareTo` priority bucket (`0..=7`, lower sorts first):
+/// non-blank before blank, locked before unlocked, non-voiding before voiding.
+@budget(max_heap_allocs: 0)
+pub fn storage_priority_key(is_blank: bool, is_locked: bool, is_voiding: bool) -> u8 {
+    (if is_blank { 4u8 } else { 0u8 })
+        | (if is_locked { 0u8 } else { 2u8 })
+        | (if is_voiding { 1u8 } else { 0u8 })
+}
+
+/// Accumulates one `(amount, capacity)` view into a comparator calculation.
+@derive(Copy, Eq)
+pub struct RedstoneAccum {
+    /// Sum of clamped `amount / capacity` ratios in `[0.0, 1.0]`.
+    pub fill_sum: f64
+    /// Number of views accumulated.
+    pub view_count: u64
+    /// True if any view had `amount > 0`.
+    pub has_non_empty: bool
+}
+
+/// Creates a zeroed `RedstoneAccum`.
+@budget(max_heap_allocs: 0)
+pub fn RedstoneAccum.new() -> RedstoneAccum {
+    RedstoneAccum { fill_sum: 0.0f64, view_count: 0u64, has_non_empty: false }
+}
+
+/// Adds one storage view to the comparator accumulator.
+@budget(max_heap_allocs: 0)
+pub fn RedstoneAccum.add(mut a: RedstoneAccum, amount: i64, capacity: i64) {
+    a.view_count += 1u64
+    if amount > 0i64 {
+        a.has_non_empty = true
+        if capacity > 0i64 {
+            let ratio: f64 = if amount >= capacity { 1.0f64 } else { amount.to_f64() / capacity.to_f64() }
+            a.fill_sum += if ratio > 1.0f64 { 1.0f64 } else if ratio < 0.0f64 { 0.0f64 } else { ratio }
+        }
+    }
+}
+
+/// Finalizes the `0..=15` analog comparator signal matching `StorageUtil.getRedstoneSignal`.
+@budget(max_heap_allocs: 0)
+pub fn RedstoneAccum.finish(a: RedstoneAccum) -> u8 {
+    if a.view_count == 0u64 { return 0u8 }
+    let avg: f64 = a.fill_sum / a.view_count.to_f64()
+    let scaled: i64 = (avg * 14.0f64).to_i64() + (if a.has_non_empty { 1i64 } else { 0i64 })
+    if scaled <= 0i64 { 0u8 } else if scaled >= 15i64 { 15u8 } else { scaled.to_u8() }
+}
+
+/// One slot of a standard `single_drawer`, `double_drawer`, or `quad_drawer`.
+@derive(Copy, Eq)
+pub struct DrawerSlot {
+    /// Slot modifiers, upgrade, and limiter.
+    pub settings: ModifierSettings
+    /// Stored item identity (blank when empty and unlocked/non-duping).
+    pub item: ItemKey
+    /// Default max stack size of `item` (`1..=255`, `64` when blank).
+    pub max_stack: u16
+    /// True stored count (without duping-mode `ED_I64_MAX` override).
+    pub amount: i64
+}
+
+/// Returns an empty `DrawerSlot`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.empty() -> DrawerSlot {
+    DrawerSlot {
+        settings: ModifierSettings.empty(),
+        item: ItemKey.blank(),
+        max_stack: 64u16,
+        amount: 0i64,
+    }
+}
+
+/// Returns `true` when this slot holds no item identity.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.is_blank(s: DrawerSlot) -> bool {
+    s.item.is_blank()
+}
+
+/// Returns `true` when this slot has no item and no modifiers/upgrade/limiter.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.is_empty_state(s: DrawerSlot) -> bool {
+    s.item.is_blank() && !s.settings.has_any()
+}
+
+/// Returns the externally reported amount (`ED_I64_MAX` when duping on a non-blank slot).
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.reported_amount(s: DrawerSlot) -> i64 {
+    if s.settings.duping && !s.item.is_blank() { ED_I64_MAX } else { s.amount }
+}
+
+/// Computes the slot's capacity using `probe_max_stack` (saturating, overflow-free).
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.capacity_for(s: DrawerSlot, slot_count: u8, probe_max_stack: u16, cfg: EdConfig) -> i64 {
+    let cap: i64 = if cfg.drawer_capacity < 1i64 { 1i64 } else { cfg.drawer_capacity }
+    if cfg.slot_count_affects_capacity && slot_count > 1u8 {
+        cap = cap / slot_count.to_i64()
+    }
+    if cfg.stack_size_affects_capacity {
+        cap = scale_cap_by_stack_size(cap, probe_max_stack)
+    }
+    cap = cfg.apply_upgrade(s.settings.upgrade, cap)
+    let lim: i64 = s.settings.effective_limit()
+    if lim < cap { cap = lim }
+    if cap < 0i64 { 0i64 } else { cap }
+}
+
+/// Computes the slot's current capacity.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.capacity(s: DrawerSlot, slot_count: u8, cfg: EdConfig) -> i64 {
+    let ms: u16 = if s.item.is_blank() { 64u16 } else { s.max_stack }
+    s.capacity_for(slot_count, ms, cfg)
+}
+
+/// Returns `true` when the slot is at or above capacity and not duping.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.is_full(s: DrawerSlot, slot_count: u8, cfg: EdConfig) -> bool {
+    !s.settings.duping && !s.item.is_blank() && s.amount >= s.capacity(slot_count, cfg)
+}
+
+/// Returns the slot's `DrawerStorage.compareTo` priority key.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.priority_key(s: DrawerSlot) -> u8 {
+    storage_priority_key(s.item.is_blank(), s.settings.locked, s.settings.voiding)
+}
+
+/// Inserts `stack` into `s` with strict 64-bit overflow and conservation safety.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.insert(
+    mut s: DrawerSlot,
+    stack: EdStack,
+    slot_count: u8,
+    lock_override: bool,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+) -> InsertOutcome {
+    if stack.is_empty() || !can_store { return InsertOutcome.zero() }
+    if !s.item.is_blank() && s.item != stack.key { return InsertOutcome.zero() }
+    if s.item.is_blank() && s.settings.locked && !lock_override { return InsertOutcome.zero() }
+
+    let probe_ms: u16 = if s.item.is_blank() { stack.max_stack } else { s.max_stack }
+    let cap: i64 = s.capacity_for(slot_count, probe_ms, cfg)
+    let space: i64 = if cap > s.amount { cap - s.amount } else { 0i64 }
+    let to_store: i64 = if stack.count < space { stack.count } else { space }
+    let sorting_changed: bool = false
+    if to_store > 0i64 {
+        if s.item.is_blank() { sorting_changed = true }
+        if !simulate {
+            s.amount = sat_add_i64(s.amount, to_store)
+            if s.item.is_blank() {
+                s.item = stack.key
+                s.max_stack = stack.max_stack
+            }
+        }
+    }
+    if s.settings.voiding {
+        let voided: i64 = stack.count - to_store
+        return InsertOutcome {
+            accepted: stack.count,
+            stored_base: to_store,
+            voided_base: voided,
+            sorting_changed,
+        }
+    }
+    InsertOutcome {
+        accepted: to_store,
+        stored_base: to_store,
+        voided_base: 0i64,
+        sorting_changed,
+    }
+}
+
+/// Extracts up to `max_amount` of `item` from `s`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.extract(
+    mut s: DrawerSlot,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    if item.is_blank() || max_amount <= 0i64 || s.item != item {
+        return ExtractOutcome.zero()
+    }
+    let real: i64 = if s.amount < max_amount { s.amount } else { max_amount }
+    let sorting_changed: bool = false
+    if real > 0i64 {
+        let next_amt: i64 = s.amount - real
+        let clears: bool = next_amt == 0i64 && !s.settings.locked && !s.settings.duping
+        if clears { sorting_changed = true }
+        if !simulate {
+            s.amount = next_amt
+            if clears {
+                s.item = ItemKey.blank()
+                s.max_stack = 64u16
+            }
+        }
+    }
+    ExtractOutcome {
+        extracted: if s.settings.duping { max_amount } else { real },
+        real_removed: real,
+        sorting_changed,
+    }
+}
+
+/// Sets the lock flag on `s`, clearing `item` if unlocked at `amount == 0`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerSlot.set_locked(mut s: DrawerSlot, locked: bool) {
+    if !locked && s.amount == 0i64 {
+        s.item = ItemKey.blank()
+        s.max_stack = 64u16
+    }
+    s.settings.locked = locked
+}
+
+priv fn make_returned_upgrade(tier: UpgradeTier, meta: u32, ids: IdCatalog) -> EdStack {
+    if tier == .None { return EdStack.empty() }
+    EdStack.new(ids.upgrade_hash(tier), meta, 64u16, 1i64)
+}
+
+priv fn make_returned_limiter(has: bool, meta: u32, ids: IdCatalog) -> EdStack {
+    if !has { return EdStack.empty() }
+    EdStack.new(ids.item_hash(.Limiter), meta, 64u16, 1i64)
+}
+
+/// Swaps or removes the capacity upgrade on `s`.
+pub fn DrawerSlot.change_upgrade(
+    mut s: DrawerSlot,
+    new_tier: UpgradeTier,
+    new_meta: u32,
+    slot_count: u8,
+    cfg: EdConfig,
+    ids: IdCatalog,
+) -> ModChangeResult {
+    let old_tier: UpgradeTier = s.settings.upgrade
+    let old_meta: u32 = s.settings.upgrade_meta
+    if new_tier == .None && old_tier == .None {
+        return ModChangeResult.failed(.NoOp)
+    }
+    s.settings.upgrade = new_tier
+    s.settings.upgrade_meta = if new_tier == .None { 0u32 } else { new_meta }
+    let new_cap: i64 = s.capacity(slot_count, cfg)
+    if s.amount > new_cap && cfg.block_upgrade_removals_with_overflow {
+        s.settings.upgrade = old_tier
+        s.settings.upgrade_meta = old_meta
+        return ModChangeResult.failed(.OverflowUpgrade)
+    }
+    let excess: Vec<EdStack> = Vec.new<EdStack>()
+    if s.amount > new_cap && !s.item.is_blank() {
+        let drop_n: i64 = s.amount - new_cap
+        s.amount = new_cap
+        excess.push(EdStack.of_key(s.item, s.max_stack, drop_n))
+        if s.amount == 0i64 && !s.settings.locked && !s.settings.duping {
+            s.item = ItemKey.blank()
+            s.max_stack = 64u16
+        }
+    }
+    ModChangeResult {
+        ok: true,
+        fail: .None,
+        returned: make_returned_upgrade(old_tier, old_meta, ids),
+        returned_limiter_limit: ED_NO_LIMIT,
+        excess: move excess,
+    }
+}
+
+/// Swaps or removes the capacity limiter on `s`.
+pub fn DrawerSlot.change_limiter(
+    mut s: DrawerSlot,
+    new_has: bool,
+    new_limit: i64,
+    new_meta: u32,
+    slot_count: u8,
+    cfg: EdConfig,
+    ids: IdCatalog,
+) -> ModChangeResult {
+    let old_has: bool = s.settings.has_limiter
+    let old_lim: i64 = s.settings.limiter_limit
+    let old_meta: u32 = s.settings.limiter_meta
+    if !new_has && !old_has {
+        return ModChangeResult.failed(.NoOp)
+    }
+    s.settings.has_limiter = new_has
+    s.settings.limiter_limit = if !new_has || new_limit <= 0i64 { ED_NO_LIMIT } else { new_limit }
+    s.settings.limiter_meta = if new_has { new_meta } else { 0u32 }
+    let new_cap: i64 = s.capacity(slot_count, cfg)
+    if s.amount > new_cap && cfg.block_upgrade_removals_with_overflow {
+        s.settings.has_limiter = old_has
+        s.settings.limiter_limit = old_lim
+        s.settings.limiter_meta = old_meta
+        return ModChangeResult.failed(.OverflowLimiter)
+    }
+    let excess: Vec<EdStack> = Vec.new<EdStack>()
+    if s.amount > new_cap && !s.item.is_blank() {
+        let drop_n: i64 = s.amount - new_cap
+        s.amount = new_cap
+        excess.push(EdStack.of_key(s.item, s.max_stack, drop_n))
+        if s.amount == 0i64 && !s.settings.locked && !s.settings.duping {
+            s.item = ItemKey.blank()
+            s.max_stack = 64u16
+        }
+    }
+    ModChangeResult {
+        ok: true,
+        fail: .None,
+        returned: make_returned_limiter(old_has, old_meta, ids),
+        returned_limiter_limit: if old_has { old_lim } else { ED_NO_LIMIT },
+        excess: move excess,
+    }
+}
+
+/// One tier view inside a `CompactingStorage` (index 0 = lowest tier, `compression == 1`).
+@derive(Copy, Eq)
+pub struct CompactingSlot {
+    /// Item identity at this tier.
+    pub item: ItemKey
+    /// Default max stack size of `item`.
+    pub max_stack: u16
+    /// Number of base-tier (`slots[0]`) items per 1 item of this tier (`>= 1`).
+    pub compression: i64
+    /// True when disabled (e.g. slot 2 on a 2-tier ladder).
+    pub blocked: bool
+}
+
+/// Returns a reset `CompactingSlot`.
+@budget(max_heap_allocs: 0)
+pub fn CompactingSlot.reset(blocked: bool) -> CompactingSlot {
+    CompactingSlot { item: ItemKey.blank(), max_stack: 64u16, compression: 1i64, blocked }
+}
+
+/// Pooled single-counter storage for `compacting_drawer` (1 to 3 active tiers).
+@derive(Copy, Eq)
+pub struct CompactingStorage {
+    /// Shared modifiers, upgrade, and limiter for the whole compacting drawer.
+    pub settings: ModifierSettings
+    /// Base (lowest-tier) item identity (blank when empty).
+    pub base_item: ItemKey
+    /// Default max stack size of `base_item`.
+    pub base_max_stack: u16
+    /// True stored count in base-tier units (single source of truth; zero cross-tier dupes).
+    pub amount: i64
+    /// Up to 3 tier slots (lowest to highest; unused trailing slots are `blocked`).
+    pub slots: [CompactingSlot; 3]
+    /// Number of leading non-blocked slots (`1..=3`; `3` when blank).
+    pub active_count: u8
+    /// True when `base_item` needs its ladder resolved on the next server step.
+    pub update_pending: bool
+}
+
+/// Returns an empty `CompactingStorage` (all 3 slots open/blank, matching upstream).
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.empty() -> CompactingStorage {
+    CompactingStorage {
+        settings: ModifierSettings.empty(),
+        base_item: ItemKey.blank(),
+        base_max_stack: 64u16,
+        amount: 0i64,
+        slots: [CompactingSlot.reset(false), CompactingSlot.reset(false), CompactingSlot.reset(false)],
+        active_count: 3u8,
+        update_pending: false,
+    }
+}
+
+/// Returns `true` when no item is assigned to this compacting drawer.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.is_blank(cs: CompactingStorage) -> bool {
+    cs.base_item.is_blank()
+}
+
+/// Returns `true` when blank and carrying no upgrade, limiter, or boolean modifier.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.is_empty_state(cs: CompactingStorage) -> bool {
+    cs.base_item.is_blank() && !cs.settings.has_any()
+}
+
+/// Returns the `DrawerStorage.compareTo` priority key.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.priority_key(cs: CompactingStorage) -> u8 {
+    storage_priority_key(cs.base_item.is_blank(), cs.settings.locked, cs.settings.voiding)
+}
+
+/// Clears the assigned item and resets all 3 slots to open/blank (keeps modifiers).
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.clear(mut cs: CompactingStorage) {
+    cs.base_item = ItemKey.blank()
+    cs.base_max_stack = 64u16
+    cs.amount = 0i64
+    cs.slots = [CompactingSlot.reset(false), CompactingSlot.reset(false), CompactingSlot.reset(false)]
+    cs.active_count = 3u8
+    cs.update_pending = false
+}
+
+/// Applies `ladder` to `cs.base_item`, choosing `1..=3` tiers and scaling `cs.amount`
+/// if `base_item` shifted down to a lower tier (saturating, never overflows).
+pub fn CompactingStorage.apply_ladder(mut cs: CompactingStorage, ladder: CompressionLadder, ic: ItemCatalog) {
+    if cs.base_item.is_blank() {
+        cs.clear()
+        return
+    }
+    let pos_i: i32 = ladder.position_of(cs.base_item)
+    if pos_i < 0i32 || ladder.steps.is_empty() {
+        let ms: u16 = ic.max_stack_of(cs.base_item.item_hash)
+        cs.slots[0u64] = CompactingSlot { item: cs.base_item, max_stack: ms, compression: 1i64, blocked: false }
+        cs.slots[1u64] = CompactingSlot.reset(true)
+        cs.slots[2u64] = CompactingSlot.reset(true)
+        cs.base_max_stack = ms
+        cs.active_count = 1u8
+        cs.update_pending = false
+        return
+    }
+    let (positions, cnt): ([u64; 3], u8) = choose_ladder_positions(ladder.steps.len(), pos_i.to_u64())
+    let global_comp: i64 = ladder.steps[positions[0u64]].size
+    let gc: i64 = if global_comp < 1i64 { 1i64 } else { global_comp }
+    cs.slots = [CompactingSlot.reset(true), CompactingSlot.reset(true), CompactingSlot.reset(true)]
+    let init_comp: i64 = 1i64
+    let i: u64 = 0u64
+    while i < cnt.to_u64() {
+        let step: CompressionStep = ladder.steps[positions[i]]
+        let rel: i64 = step.size / gc
+        let comp: i64 = if rel < 1i64 { 1i64 } else { rel }
+        let ms: u16 = ic.max_stack_of(step.item.item_hash)
+        cs.slots[i] = CompactingSlot { item: step.item, max_stack: ms, compression: comp, blocked: false }
+        if step.item == cs.base_item {
+            init_comp = comp
+        }
+        i += 1u64
+    }
+    cs.base_item = cs.slots[0u64].item
+    cs.base_max_stack = cs.slots[0u64].max_stack
+    if init_comp > 1i64 && cs.amount > 0i64 {
+        cs.amount = sat_mul_i64(cs.amount, init_comp)
+    }
+    cs.active_count = cnt
+    cs.update_pending = false
+}
+
+/// Returns the highest active tier's compression factor (`>= 1`).
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.total_compression(cs: CompactingStorage) -> i64 {
+    if cs.active_count == 0u8 || cs.base_item.is_blank() { return 1i64 }
+    let idx: u64 = (if cs.active_count > 3u8 { 3u8 } else { cs.active_count } - 1u8).to_u64()
+    let c: i64 = cs.slots[idx].compression
+    if c < 1i64 { 1i64 } else { c }
+}
+
+/// Computes total capacity in base-tier units using saturating 64-bit arithmetic.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.capacity(cs: CompactingStorage, cfg: EdConfig) -> i64 {
+    let cap: i64 = if cfg.compacting_capacity < 1i64 { 1i64 } else { cfg.compacting_capacity }
+    if cfg.stack_size_affects_capacity {
+        let ms: u16 = if cs.base_item.is_blank() { 64u16 } else { cs.base_max_stack }
+        cap = scale_cap_by_stack_size(cap, ms)
+    }
+    cap = cfg.apply_upgrade(cs.settings.upgrade, cap)
+    cap = sat_mul_i64(cap, cs.total_compression())
+    let lim: i64 = cs.settings.effective_limit()
+    if lim < cap { cap = lim }
+    if cap < 0i64 { 0i64 } else { cap }
+}
+
+/// Returns the true count available in tier `slot` (without duping override).
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.slot_true_amount(cs: CompactingStorage, slot: u64) -> i64 {
+    if slot >= ED_COMP_SLOTS || cs.slots[slot].blocked || cs.base_item.is_blank() { return 0i64 }
+    let c: i64 = cs.slots[slot].compression
+    if c <= 0i64 { 0i64 } else { cs.amount / c }
+}
+
+/// Returns the externally reported count in tier `slot` (`ED_I64_MAX` when duping).
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.slot_reported_amount(cs: CompactingStorage, slot: u64) -> i64 {
+    if slot >= ED_COMP_SLOTS || cs.slots[slot].blocked || cs.base_item.is_blank() { return 0i64 }
+    if cs.settings.duping { ED_I64_MAX } else { cs.slot_true_amount(slot) }
+}
+
+/// Returns the capacity of tier `slot` in that tier's units.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.slot_capacity(cs: CompactingStorage, slot: u64, cfg: EdConfig) -> i64 {
+    if slot >= ED_COMP_SLOTS || cs.slots[slot].blocked { return 0i64 }
+    let c: i64 = cs.slots[slot].compression
+    if c <= 0i64 { 0i64 } else { cs.capacity(cfg) / c }
+}
+
+/// Returns `true` when the compacting drawer is at capacity and not duping.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.is_full(cs: CompactingStorage, cfg: EdConfig) -> bool {
+    !cs.settings.duping && !cs.base_item.is_blank() && cs.amount >= cs.capacity(cfg)
+}
+
+/// Returns the active slot index matching `item`, if any.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.find_tier(cs: CompactingStorage, item: ItemKey) -> Option<u64> {
+    if item.is_blank() || cs.base_item.is_blank() { return .None }
+    let i: u64 = 0u64
+    while i < cs.active_count.to_u64() && i < ED_COMP_SLOTS {
+        if !cs.slots[i].blocked && cs.slots[i].item == item { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn comp_insert_bound_slot(
+    mut cs: CompactingStorage,
+    slot: u64,
+    count: i64,
+    simulate: bool,
+    cfg: EdConfig,
+) -> InsertOutcome {
+    let comp: i64 = cs.slots[slot].compression
+    if comp <= 0i64 || count <= 0i64 { return InsertOutcome.zero() }
+    let cap: i64 = cs.capacity(cfg)
+    let rem_base: i64 = if cap > cs.amount { cap - cs.amount } else { 0i64 }
+    let space: i64 = rem_base / comp
+    if cs.settings.voiding && count > space {
+        // Since count >= space + 1, count * comp > rem_base, so filling to cap
+        // never creates items out of thin air; it strictly voids the surplus.
+        let added_base: i64 = rem_base
+        let total_in_base: i64 = sat_mul_i64(count, comp)
+        let voided_base: i64 = if total_in_base > added_base { total_in_base - added_base } else { 0i64 }
+        if !simulate && added_base > 0i64 {
+            cs.amount = cap
+        }
+        return InsertOutcome {
+            accepted: count,
+            stored_base: added_base,
+            voided_base,
+            sorting_changed: false,
+        }
+    }
+    let ins: i64 = if count < space { count } else { space }
+    if ins <= 0i64 { return InsertOutcome.zero() }
+    let delta: i64 = ins * comp
+    if !simulate {
+        cs.amount = sat_add_i64(cs.amount, delta)
+    }
+    InsertOutcome {
+        accepted: ins,
+        stored_base: delta,
+        voided_base: 0i64,
+        sorting_changed: false,
+    }
+}
+
+/// Inserts `stack` into a specific tier `slot` (or binds the drawer if blank, using `cm`).
+pub fn CompactingStorage.insert_slot(
+    mut cs: CompactingStorage,
+    slot: u64,
+    stack: EdStack,
+    lock_override: bool,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+    cm: CompressionManager,
+    ic: ItemCatalog,
+) -> InsertOutcome {
+    if stack.is_empty() || !can_store || slot >= ED_COMP_SLOTS { return InsertOutcome.zero() }
+    if cs.slots[slot].blocked { return InsertOutcome.zero() }
+    if cs.base_item.is_blank() {
+        if cs.settings.locked && !lock_override { return InsertOutcome.zero() }
+        let trial: CompactingStorage = cs
+        trial.base_item = stack.key
+        trial.base_max_stack = stack.max_stack
+        trial.amount = 0i64
+        let lad: CompressionLadder = cm.get_cached_or_singleton(stack.key)
+        trial.apply_ladder(lad, ic)
+        // Preserve caller-supplied max_stack if VCAT didn't have it.
+        if trial.find_tier(stack.key) is .Some(ti) {
+            if ic.max_stack.lookup(stack.key.item_hash).is_none() {
+                trial.slots[ti].max_stack = stack.max_stack
+                if ti == 0u64 { trial.base_max_stack = stack.max_stack }
+            }
+            let out: InsertOutcome = comp_insert_bound_slot(mut trial, ti, stack.count, false, cfg)
+            if out.accepted <= 0i64 {
+                return InsertOutcome.zero()
+            }
+            if !simulate {
+                cs = trial
+            }
+            return InsertOutcome {
+                accepted: out.accepted,
+                stored_base: out.stored_base,
+                voided_base: out.voided_base,
+                sorting_changed: true,
+            }
+        }
+        return InsertOutcome.zero()
+    }
+    if cs.slots[slot].item != stack.key { return InsertOutcome.zero() }
+    comp_insert_bound_slot(mut cs, slot, stack.count, simulate, cfg)
+}
+
+/// Inserts `stack` into whichever active tier matches (or binds the drawer if blank).
+pub fn CompactingStorage.insert_any(
+    mut cs: CompactingStorage,
+    stack: EdStack,
+    lock_override: bool,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+    cm: CompressionManager,
+    ic: ItemCatalog,
+) -> InsertOutcome {
+    if stack.is_empty() || !can_store { return InsertOutcome.zero() }
+    if cs.base_item.is_blank() {
+        return cs.insert_slot(0u64, stack, lock_override, can_store, simulate, cfg, cm, ic)
+    }
+    let .Some(ti) = cs.find_tier(stack.key) else { return InsertOutcome.zero() }
+    comp_insert_bound_slot(mut cs, ti, stack.count, simulate, cfg)
+}
+
+/// Extracts up to `max_amount` of `item` from tier `slot`.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.extract_slot(
+    mut cs: CompactingStorage,
+    slot: u64,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    if item.is_blank() || max_amount <= 0i64 || slot >= ED_COMP_SLOTS { return ExtractOutcome.zero() }
+    if cs.slots[slot].blocked || cs.slots[slot].item != item { return ExtractOutcome.zero() }
+    let comp: i64 = cs.slots[slot].compression
+    if comp <= 0i64 { return ExtractOutcome.zero() }
+    let avail: i64 = cs.amount / comp
+    let real: i64 = if avail < max_amount { avail } else { max_amount }
+    let sorting_changed: bool = false
+    if real > 0i64 {
+        let next_amt: i64 = cs.amount - real * comp
+        let clears: bool = next_amt == 0i64 && !cs.settings.locked && !cs.settings.duping
+        if clears { sorting_changed = true }
+        if !simulate {
+            cs.amount = next_amt
+            if clears { cs.clear() }
+        }
+    }
+    ExtractOutcome {
+        extracted: if cs.settings.duping { max_amount } else { real },
+        real_removed: real,
+        sorting_changed,
+    }
+}
+
+/// Extracts up to `max_amount` of `item` from whichever active tier matches.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.extract_any(
+    mut cs: CompactingStorage,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    let .Some(ti) = cs.find_tier(item) else { return ExtractOutcome.zero() }
+    cs.extract_slot(ti, item, max_amount, simulate)
+}
+
+/// Sets the lock flag, clearing the drawer when unlocked at `amount == 0`.
+@budget(max_heap_allocs: 0)
+pub fn CompactingStorage.set_locked(mut cs: CompactingStorage, locked: bool) {
+    if !locked && cs.amount == 0i64 {
+        cs.clear()
+    }
+    cs.settings.locked = locked
+}
+
+/// Decomposes `total_base` into highest-to-lowest tier stacks (exact conservation).
+pub fn CompactingStorage.decompose_amount(cs: CompactingStorage, total_base: i64) -> Vec<EdStack> {
+    let out: Vec<EdStack> = Vec.new<EdStack>()
+    if total_base <= 0i64 || cs.base_item.is_blank() { return out }
+    let rem: i64 = total_base
+    let idx: i32 = cs.active_count.to_i32() - 1i32
+    while idx >= 0i32 && rem > 0i64 {
+        let sl: CompactingSlot = cs.slots[idx.to_u64()]
+        if !sl.blocked && !sl.item.is_blank() && sl.compression > 0i64 {
+            let n: i64 = rem / sl.compression
+            if n > 0i64 {
+                out.push(EdStack.of_key(sl.item, sl.max_stack, n))
+                rem -= n * sl.compression
+            }
+        }
+        idx -= 1i32
+    }
+    if rem > 0i64 {
+        out.push(EdStack.of_key(cs.base_item, cs.base_max_stack, rem))
+    }
+    out
+}
+
+/// Swaps or removes the capacity upgrade on `cs`.
+pub fn CompactingStorage.change_upgrade(
+    mut cs: CompactingStorage,
+    new_tier: UpgradeTier,
+    new_meta: u32,
+    cfg: EdConfig,
+    ids: IdCatalog,
+) -> ModChangeResult {
+    let old_tier: UpgradeTier = cs.settings.upgrade
+    let old_meta: u32 = cs.settings.upgrade_meta
+    if new_tier == .None && old_tier == .None {
+        return ModChangeResult.failed(.NoOp)
+    }
+    cs.settings.upgrade = new_tier
+    cs.settings.upgrade_meta = if new_tier == .None { 0u32 } else { new_meta }
+    let new_cap: i64 = cs.capacity(cfg)
+    if cs.amount > new_cap && cfg.block_upgrade_removals_with_overflow {
+        cs.settings.upgrade = old_tier
+        cs.settings.upgrade_meta = old_meta
+        return ModChangeResult.failed(.OverflowUpgrade)
+    }
+    let excess: Vec<EdStack> = if cs.amount > new_cap && !cs.base_item.is_blank() {
+        let diff: i64 = cs.amount - new_cap
+        let drops: Vec<EdStack> = cs.decompose_amount(diff)
+        cs.amount = new_cap
+        if cs.amount == 0i64 && !cs.settings.locked && !cs.settings.duping {
+            cs.clear()
+        }
+        drops
+    } else {
+        Vec.new<EdStack>()
+    }
+    ModChangeResult {
+        ok: true,
+        fail: .None,
+        returned: make_returned_upgrade(old_tier, old_meta, ids),
+        returned_limiter_limit: ED_NO_LIMIT,
+        excess: move excess,
+    }
+}
+
+/// Swaps or removes the capacity limiter on `cs`.
+pub fn CompactingStorage.change_limiter(
+    mut cs: CompactingStorage,
+    new_has: bool,
+    new_limit: i64,
+    new_meta: u32,
+    cfg: EdConfig,
+    ids: IdCatalog,
+) -> ModChangeResult {
+    let old_has: bool = cs.settings.has_limiter
+    let old_lim: i64 = cs.settings.limiter_limit
+    let old_meta: u32 = cs.settings.limiter_meta
+    if !new_has && !old_has {
+        return ModChangeResult.failed(.NoOp)
+    }
+    cs.settings.has_limiter = new_has
+    cs.settings.limiter_limit = if !new_has || new_limit <= 0i64 { ED_NO_LIMIT } else { new_limit }
+    cs.settings.limiter_meta = if new_has { new_meta } else { 0u32 }
+    let new_cap: i64 = cs.capacity(cfg)
+    if cs.amount > new_cap && cfg.block_upgrade_removals_with_overflow {
+        cs.settings.has_limiter = old_has
+        cs.settings.limiter_limit = old_lim
+        cs.settings.limiter_meta = old_meta
+        return ModChangeResult.failed(.OverflowLimiter)
+    }
+    let excess: Vec<EdStack> = if cs.amount > new_cap && !cs.base_item.is_blank() {
+        let diff: i64 = cs.amount - new_cap
+        let drops: Vec<EdStack> = cs.decompose_amount(diff)
+        cs.amount = new_cap
+        if cs.amount == 0i64 && !cs.settings.locked && !cs.settings.duping {
+            cs.clear()
+        }
+        drops
+    } else {
+        Vec.new<EdStack>()
+    }
+    ModChangeResult {
+        ok: true,
+        fail: .None,
+        returned: make_returned_limiter(old_has, old_meta, ids),
+        returned_limiter_limit: if old_has { old_lim } else { ED_NO_LIMIT },
+        excess: move excess,
+    }
+}
+
+/// Placed `single_drawer`, `double_drawer`, `quad_drawer`, or `compacting_drawer`.
+@derive(Copy, Eq)
+pub struct DrawerNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+    /// Block kind (`SingleDrawer`, `DoubleDrawer`, `QuadDrawer`, or `CompactingDrawer`).
+    pub kind: BlockKind
+    /// Horizontal facing (`NORTH=2..=EAST=5`).
+    pub facing: u8
+    /// `AttachFace` (`ATTACH_FLOOR=0`, `ATTACH_WALL=1`, `ATTACH_CEILING=2`).
+    pub attach_face: u8
+    /// Standard drawer slots (`0..slot_count()`).
+    pub slots: [DrawerSlot; 4]
+    /// Priority-sorted slot indices for `CombinedDrawerStorage` insert/extract.
+    pub sorted_order: [u8; 4]
+    /// Compacting drawer storage (used when `kind == .CompactingDrawer`).
+    pub comp: CompactingStorage
+    /// Last comparator level pushed to the host (`255` = unsynced).
+    pub last_comparator: u8
+    /// True while the containing chunk is loaded.
+    pub loaded: bool
+}
+
+/// Creates a new empty `DrawerNode`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.new(pos: BlockCoord, kind: BlockKind, facing: u8, attach_face: u8) -> DrawerNode {
+    let hf: u8 = if is_horiz_face(facing) { facing } else { content.FACE_NORTH }
+    let af: u8 = if is_valid_attach(attach_face) { attach_face } else { ATTACH_WALL }
+    DrawerNode {
+        pos,
+        kind,
+        facing: hf,
+        attach_face: af,
+        slots: [DrawerSlot.empty(), DrawerSlot.empty(), DrawerSlot.empty(), DrawerSlot.empty()],
+        sorted_order: [0u8, 1u8, 2u8, 3u8],
+        comp: CompactingStorage.empty(),
+        last_comparator: 255u8,
+        loaded: true,
+    }
+}
+
+/// Returns `true` when `d` is a `compacting_drawer`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.is_compacting(d: DrawerNode) -> bool {
+    d.kind == .CompactingDrawer
+}
+
+/// Returns the standard slot count (`1`, `2`, `4`) or `0` for compacting.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.std_slot_count(d: DrawerNode) -> u8 {
+    block_standard_slots(d.kind)
+}
+
+/// Returns `true` when `d` has no stored items and no modifiers/upgrades/limiters.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.is_empty_state(d: DrawerNode) -> bool {
+    if d.kind == .CompactingDrawer {
+        return d.comp.is_empty_state()
+    }
+    let n: u64 = d.std_slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if !d.slots[i].is_empty_state() { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when any slot on `d` is locked (for `PORT_FLAG_FILTERED`).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.any_locked(d: DrawerNode) -> bool {
+    if d.kind == .CompactingDrawer { return d.comp.settings.locked }
+    let n: u64 = d.std_slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if d.slots[i].settings.locked { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Re-sorts `d.sorted_order` (stable insertion sort, zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.sort_slots(mut d: DrawerNode) {
+    let n: u64 = d.std_slot_count().to_u64()
+    let ord: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+    let i: u64 = 1u64
+    while i < n {
+        let cur: u8 = ord[i]
+        let ck: u8 = d.slots[cur.to_u64()].priority_key()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: u8 = ord[j - 1u64]
+            if d.slots[prev.to_u64()].priority_key() > ck {
+                ord[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        ord[j] = cur
+        i += 1u64
+    }
+    d.sorted_order = ord
+}
+
+/// Inserts `stack` into `d` following `CombinedDrawerStorage` priority order (or compacting tiers).
+pub fn DrawerNode.insert_any(
+    mut d: DrawerNode,
+    stack: EdStack,
+    can_store: bool,
+    simulate: bool,
+    cfg: EdConfig,
+    cm: CompressionManager,
+    ic: ItemCatalog,
+) -> InsertOutcome {
+    if stack.is_empty() || !can_store { return InsertOutcome.zero() }
+    if d.kind == .CompactingDrawer {
+        return d.comp.insert_any(stack, false, can_store, simulate, cfg, cm, ic)
+    }
+    let sc: u8 = d.std_slot_count()
+    let n: u64 = sc.to_u64()
+    let rem: i64 = stack.count
+    let acc: i64 = 0i64
+    let stored: i64 = 0i64
+    let voided: i64 = 0i64
+    let sort_chg: bool = false
+    let i: u64 = 0u64
+    while i < n && rem > 0i64 {
+        let si: u64 = d.sorted_order[i].to_u64()
+        let offer: EdStack = EdStack.of_key(stack.key, stack.max_stack, rem)
+        let r: InsertOutcome = d.slots[si].insert(offer, sc, false, can_store, simulate, cfg)
+        acc = sat_add_i64(acc, r.accepted)
+        stored = sat_add_i64(stored, r.stored_base)
+        voided = sat_add_i64(voided, r.voided_base)
+        if r.sorting_changed { sort_chg = true }
+        rem -= r.accepted
+        i += 1u64
+    }
+    if !simulate && sort_chg { d.sort_slots() }
+    InsertOutcome { accepted: acc, stored_base: stored, voided_base: voided, sorting_changed: sort_chg }
+}
+
+/// Extracts up to `max_amount` of `item` from `d` in `CombinedDrawerStorage` order.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.extract_any(
+    mut d: DrawerNode,
+    item: ItemKey,
+    max_amount: i64,
+    simulate: bool,
+) -> ExtractOutcome {
+    if item.is_blank() || max_amount <= 0i64 { return ExtractOutcome.zero() }
+    if d.kind == .CompactingDrawer {
+        return d.comp.extract_any(item, max_amount, simulate)
+    }
+    let n: u64 = d.std_slot_count().to_u64()
+    let rem: i64 = max_amount
+    let got: i64 = 0i64
+    let real: i64 = 0i64
+    let sort_chg: bool = false
+    let i: u64 = 0u64
+    while i < n && rem > 0i64 {
+        let si: u64 = d.sorted_order[i].to_u64()
+        let r: ExtractOutcome = d.slots[si].extract(item, rem, simulate)
+        got = sat_add_i64(got, r.extracted)
+        real = sat_add_i64(real, r.real_removed)
+        if r.sorting_changed { sort_chg = true }
+        rem -= r.extracted
+        i += 1u64
+    }
+    if !simulate && sort_chg { d.sort_slots() }
+    ExtractOutcome { extracted: got, real_removed: real, sorting_changed: sort_chg }
+}
+
+/// Computes the `0..=15` analog comparator signal for `d`.
+@budget(max_heap_allocs: 0)
+pub fn DrawerNode.comparator_signal(d: DrawerNode, cfg: EdConfig) -> u8 {
+    let acc: RedstoneAccum = RedstoneAccum.new()
+    if d.kind == .CompactingDrawer {
+        let n: u64 = if d.comp.base_item.is_blank() { 3u64 } else { d.comp.active_count.to_u64() }
+        let i: u64 = 0u64
+        while i < n && i < ED_COMP_SLOTS {
+            acc.add(d.comp.slot_reported_amount(i), d.comp.slot_capacity(i, cfg))
+            i += 1u64
+        }
+        return acc.finish()
+    }
+    let sc: u8 = d.std_slot_count()
+    let i: u64 = 0u64
+    while i < sc.to_u64() {
+        acc.add(d.slots[i].reported_amount(), d.slots[i].capacity(sc, cfg))
+        i += 1u64
+    }
+    acc.finish()
+}
+
+/// Collects and clears all true stored items (never infinite duping counts) for
+/// `drawersDropContentsOnBreak`, leaving modifiers/upgrades/limiters intact on `d`.
+pub fn DrawerNode.drain_contents_for_drop(mut d: DrawerNode) -> Vec<EdStack> {
+    if d.kind == .CompactingDrawer {
+        let drops: Vec<EdStack> = d.comp.decompose_amount(d.comp.amount)
+        d.comp.amount = 0i64
+        if !d.comp.settings.locked && !d.comp.settings.duping {
+            d.comp.clear()
+        }
+        return drops
+    }
+    let out: Vec<EdStack> = Vec.new<EdStack>()
+    let n: u64 = d.std_slot_count().to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if !d.slots[i].item.is_blank() && d.slots[i].amount > 0i64 {
+            out.push(EdStack.of_key(d.slots[i].item, d.slots[i].max_stack, d.slots[i].amount))
+            d.slots[i].amount = 0i64
+            if !d.slots[i].settings.locked && !d.slots[i].settings.duping {
+                d.slots[i].item = ItemKey.blank()
+                d.slots[i].max_stack = 64u16
+            }
+        }
+        i += 1u64
+    }
+    d.sort_slots()
+    out
+}
+
+/// Placed `shadow_drawer` (virtual filtered view into its connected network; holds no items).
+@derive(Copy, Eq)
+pub struct ShadowDrawerNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+    /// Horizontal facing (`NORTH=2..=EAST=5`).
+    pub facing: u8
+    /// `AttachFace` (`0..=2`).
+    pub attach_face: u8
+    /// Filtered item identity (blank when unset).
+    pub item: ItemKey
+    /// Default max stack size of `item`.
+    pub max_stack: u16
+    /// Cached total matching count in the network (`-1` unset, `-2` infinite).
+    pub count_cache: i64
+    /// Hidden-overlay flag.
+    pub hidden: bool
+}
+
+/// Creates a new empty `ShadowDrawerNode`.
+@budget(max_heap_allocs: 0)
+pub fn ShadowDrawerNode.new(pos: BlockCoord, facing: u8, attach_face: u8) -> ShadowDrawerNode {
+    ShadowDrawerNode {
+        pos,
+        facing: if is_horiz_face(facing) { facing } else { content.FACE_NORTH },
+        attach_face: if is_valid_attach(attach_face) { attach_face } else { ATTACH_WALL },
+        item: ItemKey.blank(),
+        max_stack: 64u16,
+        count_cache: ED_COUNT_UNSET,
+        hidden: false,
+    }
+}
+
+/// Placed `access_point`.
+@derive(Copy, Eq)
+pub struct AccessPointNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+    /// Last comparator level pushed to the host (`255` = unsynced).
+    pub last_comparator: u8
+}
+
+/// Placed `connector`.
+@derive(Copy, Eq)
+pub struct ConnectorNode {
+    /// World coordinate.
+    pub pos: BlockCoord
+}
+
+/// Returns `true` when `item` may be stored in a drawer, matching upstream `ItemUtils.canStoreInDrawer`.
+@budget(max_heap_allocs: 0)
+pub fn can_store_in_drawer(
+    item: ItemKey,
+    is_shulker: bool,
+    has_drawer_contents: bool,
+    ids: IdCatalog,
+    cfg: EdConfig,
+) -> bool {
+    if item.is_blank() || item.item_hash == ids.air { return false }
+    if cfg.allow_recursion { return true }
+    if ids.find_block(item.item_hash) is .Some(bk) {
+        if block_is_drawer_item(bk) {
+            return !has_drawer_contents
+        }
+    }
+    if is_shulker || ids.is_vanilla_shulker(item.item_hash) {
+        return false
+    }
+    true
+}

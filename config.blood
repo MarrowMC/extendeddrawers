@@ -1,0 +1,569 @@
+namespace extendeddrawers
+
+// Complete 31-option configuration matching upstream `ConfigData`
+// (`StorageCategory` 8 + `MiscCategory` 8 + `ClientCategory` 15).
+
+/// Creative-mode block breaking behavior for drawer front and side faces.
+@derive(Copy, Eq)
+pub enum CreativeBreakingBehaviour {
+    /// Instant break as in vanilla Creative mode.
+    Break
+    /// Survival-style mining (tap extracts without breaking).
+    Mine
+    /// Cannot be broken in Creative mode.
+    NoBreak
+}
+
+/// Serializes `CreativeBreakingBehaviour` to its upstream config name.
+pub fn breaking_name(b: CreativeBreakingBehaviour) -> str {
+    match b {
+        .Break => "break".clone(),
+        .Mine => "mine".clone(),
+        .NoBreak => "no_break".clone(),
+    }
+}
+
+/// Returns the human-readable label for `CreativeBreakingBehaviour`.
+pub fn breaking_label(b: CreativeBreakingBehaviour) -> str {
+    match b {
+        .Break => "Break".clone(),
+        .Mine => "Mine".clone(),
+        .NoBreak => "No break".clone(),
+    }
+}
+
+/// Cycles to the next `CreativeBreakingBehaviour`.
+@budget(max_heap_allocs: 0)
+pub fn breaking_next(b: CreativeBreakingBehaviour) -> CreativeBreakingBehaviour {
+    match b {
+        .Break => .Mine,
+        .Mine => .NoBreak,
+        .NoBreak => .Break,
+    }
+}
+
+/// Parses `CreativeBreakingBehaviour` from its serialized name.
+pub fn breaking_parse(s: str) -> Option<CreativeBreakingBehaviour> {
+    let t: str = s.trim()
+    if t == "break" { return .Some(.Break) }
+    if t == "mine" { return .Some(.Mine) }
+    if t == "no_break" { return .Some(.NoBreak) }
+    .None
+}
+
+/// Drawer network storage caching strategy (`CachingMode`).
+@derive(Copy, Eq)
+pub enum CachingMode {
+    /// Rebuild and sort the storage list on every query.
+    None
+    /// Cache the sorted list and clear on any structural change (default).
+    Simple
+    /// Maintain the sorted list incrementally across node add/remove/unload/merge/split.
+    Smart
+}
+
+/// Serializes `CachingMode` to its upstream config name.
+pub fn caching_name(m: CachingMode) -> str {
+    match m {
+        .None => "none".clone(),
+        .Simple => "simple".clone(),
+        .Smart => "smart".clone(),
+    }
+}
+
+/// Returns the human-readable label for `CachingMode`.
+pub fn caching_label(m: CachingMode) -> str {
+    match m {
+        .None => "None".clone(),
+        .Simple => "Simple".clone(),
+        .Smart => "Smart".clone(),
+    }
+}
+
+/// Cycles to the next `CachingMode`.
+@budget(max_heap_allocs: 0)
+pub fn caching_next(m: CachingMode) -> CachingMode {
+    match m {
+        .None => .Simple,
+        .Simple => .Smart,
+        .Smart => .None,
+    }
+}
+
+/// Parses `CachingMode` from its serialized name.
+pub fn caching_parse(s: str) -> Option<CachingMode> {
+    let t: str = s.trim()
+    if t == "none" { return .Some(.None) }
+    if t == "simple" { return .Some(.Simple) }
+    if t == "smart" { return .Some(.Smart) }
+    .None
+}
+
+/// Full Extended Drawers configuration (`Storage`, `Misc`, and `Client`).
+pub struct EdConfig {
+    /// Base capacity of standard drawers in items (default `1024`, min `1`).
+    pub drawer_capacity: i64
+    /// Base capacity of compacting drawers in most-compressed items (default `1024`, min `1`).
+    pub compacting_capacity: i64
+    /// Scale capacity proportionally to item default max stack size (default `false`).
+    pub stack_size_affects_capacity: bool
+    /// Divide standard drawer slot capacity by slot count (default `true`).
+    pub slot_count_affects_capacity: bool
+    /// Tier 1 upgrade capacity multiplier (default `2`, min `1`).
+    pub t1_multiplier: i32
+    /// Tier 2 upgrade capacity multiplier (default `4`, min `1`).
+    pub t2_multiplier: i32
+    /// Tier 3 upgrade capacity multiplier (default `8`, min `1`).
+    pub t3_multiplier: i32
+    /// Tier 4 upgrade capacity multiplier (default `16`, min `1`).
+    pub t4_multiplier: i32
+
+    /// Double-click insert-all window in ticks (default `10`, `1..=20`).
+    pub insert_all_time: i32
+    /// Creative breaking behavior on the front face (default `Mine`).
+    pub front_breaking: CreativeBreakingBehaviour
+    /// Creative breaking behavior on non-front faces (default `Break`).
+    pub side_breaking: CreativeBreakingBehaviour
+    /// Network storage caching mode (default `Simple`).
+    pub caching_mode: CachingMode
+    /// Block upgrade/limiter changes that would overflow stored items (default `true`).
+    pub block_upgrade_removals_with_overflow: bool
+    /// Allow storing drawers and shulker boxes inside drawers (default `false`).
+    pub allow_recursion: bool
+    /// Drop stored items on break instead of keeping them in the drawer item (default `false`).
+    pub drawers_drop_contents_on_break: bool
+    /// Drop non-empty drawers when broken in Creative mode (default `true`).
+    pub drop_drawers_in_creative: bool
+
+    /// Item icon render distance in blocks (default `64`, `16..=256`).
+    pub item_render_distance: i32
+    /// Modifier/upgrade icon render distance in blocks (default `16`, `16..=256`).
+    pub icon_render_distance: i32
+    /// Count text render distance in blocks (default `32`, `16..=256`).
+    pub text_render_distance: i32
+    /// Display `0` on empty drawer slots (default `false`).
+    pub display_empty_count: bool
+    /// Tint count text yellow when a drawer slot is at capacity (default `true`).
+    pub indicate_full_drawers: bool
+
+    /// Item scale for small slots (default `0.35`, `0.0..=2.0`).
+    pub small_item_scale: f32
+    /// Item scale for large slots (default `0.95`, `0.0..=2.0`).
+    pub large_item_scale: f32
+    /// Text scale for small slots (default `0.5`, `0.0..=2.0`).
+    pub small_text_scale: f32
+    /// Text scale for large slots (default `0.75`, `0.0..=2.0`).
+    pub large_text_scale: f32
+    /// Text vertical offset for small slots (default `1.0`, `0.5..=1.5`).
+    pub small_text_offset: f32
+    /// Text vertical offset for large slots (default `0.9`, `0.5..=1.5`).
+    pub large_text_offset: f32
+
+    /// Sprite identifier for locked mode icon (default `extended_drawers:item/lock`).
+    pub locked_icon: str
+    /// Sprite identifier for voiding mode icon (default `minecraft:item/lava_bucket`).
+    pub voiding_icon: str
+    /// Sprite identifier for hidden mode icon (default `minecraft:item/black_dye`).
+    pub hidden_icon: str
+    /// Sprite identifier for duping mode icon (default `extended_drawers:item/dupe_wand`).
+    pub duping_icon: str
+}
+
+/// Returns the exact upstream default `EdConfig`.
+pub fn EdConfig.defaults() -> EdConfig {
+    EdConfig {
+        drawer_capacity: 1024i64,
+        compacting_capacity: 1024i64,
+        stack_size_affects_capacity: false,
+        slot_count_affects_capacity: true,
+        t1_multiplier: 2i32,
+        t2_multiplier: 4i32,
+        t3_multiplier: 8i32,
+        t4_multiplier: 16i32,
+        insert_all_time: 10i32,
+        front_breaking: .Mine,
+        side_breaking: .Break,
+        caching_mode: .Simple,
+        block_upgrade_removals_with_overflow: true,
+        allow_recursion: false,
+        drawers_drop_contents_on_break: false,
+        drop_drawers_in_creative: true,
+        item_render_distance: 64i32,
+        icon_render_distance: 16i32,
+        text_render_distance: 32i32,
+        display_empty_count: false,
+        indicate_full_drawers: true,
+        small_item_scale: 0.35f32,
+        large_item_scale: 0.95f32,
+        small_text_scale: 0.5f32,
+        large_text_scale: 0.75f32,
+        small_text_offset: 1.0f32,
+        large_text_offset: 0.9f32,
+        locked_icon: "extended_drawers:item/lock".clone(),
+        voiding_icon: "minecraft:item/lava_bucket".clone(),
+        hidden_icon: "minecraft:item/black_dye".clone(),
+        duping_icon: "extended_drawers:item/dupe_wand".clone(),
+    }
+}
+
+/// Returns a deep copy of `c`.
+pub fn EdConfig.clone_of(c: EdConfig) -> EdConfig {
+    EdConfig {
+        drawer_capacity: c.drawer_capacity,
+        compacting_capacity: c.compacting_capacity,
+        stack_size_affects_capacity: c.stack_size_affects_capacity,
+        slot_count_affects_capacity: c.slot_count_affects_capacity,
+        t1_multiplier: c.t1_multiplier,
+        t2_multiplier: c.t2_multiplier,
+        t3_multiplier: c.t3_multiplier,
+        t4_multiplier: c.t4_multiplier,
+        insert_all_time: c.insert_all_time,
+        front_breaking: c.front_breaking,
+        side_breaking: c.side_breaking,
+        caching_mode: c.caching_mode,
+        block_upgrade_removals_with_overflow: c.block_upgrade_removals_with_overflow,
+        allow_recursion: c.allow_recursion,
+        drawers_drop_contents_on_break: c.drawers_drop_contents_on_break,
+        drop_drawers_in_creative: c.drop_drawers_in_creative,
+        item_render_distance: c.item_render_distance,
+        icon_render_distance: c.icon_render_distance,
+        text_render_distance: c.text_render_distance,
+        display_empty_count: c.display_empty_count,
+        indicate_full_drawers: c.indicate_full_drawers,
+        small_item_scale: c.small_item_scale,
+        large_item_scale: c.large_item_scale,
+        small_text_scale: c.small_text_scale,
+        large_text_scale: c.large_text_scale,
+        small_text_offset: c.small_text_offset,
+        large_text_offset: c.large_text_offset,
+        locked_icon: c.locked_icon.clone(),
+        voiding_icon: c.voiding_icon.clone(),
+        hidden_icon: c.hidden_icon.clone(),
+        duping_icon: c.duping_icon.clone(),
+    }
+}
+
+/// Applies `tier` to `base_cap` using saturating 64-bit arithmetic.
+@budget(max_heap_allocs: 0)
+pub fn EdConfig.apply_upgrade(c: EdConfig, tier: UpgradeTier, base_cap: i64) -> i64 {
+    let b: i64 = if base_cap < 0i64 { 0i64 } else { base_cap }
+    match tier {
+        .None => b,
+        .T1 => sat_mul_i64(b, (if c.t1_multiplier < 1i32 { 1i32 } else { c.t1_multiplier }).to_i64()),
+        .T2 => sat_mul_i64(b, (if c.t2_multiplier < 1i32 { 1i32 } else { c.t2_multiplier }).to_i64()),
+        .T3 => sat_mul_i64(b, (if c.t3_multiplier < 1i32 { 1i32 } else { c.t3_multiplier }).to_i64()),
+        .T4 => sat_mul_i64(b, (if c.t4_multiplier < 1i32 { 1i32 } else { c.t4_multiplier }).to_i64()),
+        .Creative => ED_I64_MAX,
+    }
+}
+
+/// Returns the item scale for small or large slots.
+@budget(max_heap_allocs: 0)
+pub fn EdConfig.item_scale(c: EdConfig, small: bool) -> f32 {
+    if small { c.small_item_scale } else { c.large_item_scale }
+}
+
+/// Returns the text scale for small or large slots.
+@budget(max_heap_allocs: 0)
+pub fn EdConfig.text_scale(c: EdConfig, small: bool) -> f32 {
+    if small { c.small_text_scale } else { c.large_text_scale }
+}
+
+/// Returns the text offset for small or large slots.
+@budget(max_heap_allocs: 0)
+pub fn EdConfig.text_offset(c: EdConfig, small: bool) -> f32 {
+    if small { c.small_text_offset } else { c.large_text_offset }
+}
+
+/// Returns the maximum of item, icon, and text render distances in blocks.
+@budget(max_heap_allocs: 0)
+pub fn EdConfig.max_render_distance(c: EdConfig) -> i32 {
+    let m: i32 = if c.item_render_distance > c.icon_render_distance { c.item_render_distance } else { c.icon_render_distance }
+    if c.text_render_distance > m { c.text_render_distance } else { m }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ns_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_path_char(b: u8) -> bool {
+    is_ns_char(b) || b == '/'
+}
+
+/// Validates a Minecraft `Identifier` (`path` or `namespace:path`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_identifier(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 || n > 256u64 { return false }
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ':' {
+            if colon != n { return false }
+            colon = i
+        }
+        i += 1u64
+    }
+    if colon == n {
+        let j: u64 = 0u64
+        while j < n {
+            if !is_path_char(s.byte(j)) { return false }
+            j += 1u64
+        }
+        return true
+    }
+    if colon == 0u64 || colon + 1u64 >= n { return false }
+    let a: u64 = 0u64
+    while a < colon {
+        if !is_ns_char(s.byte(a)) { return false }
+        a += 1u64
+    }
+    let p: u64 = colon + 1u64
+    while p < n {
+        if !is_path_char(s.byte(p)) { return false }
+        p += 1u64
+    }
+    true
+}
+
+/// Normalizes a valid identifier by prepending `minecraft:` when no colon is present.
+pub fn normalize_identifier(s: str) -> str {
+    let t: str = s.trim()
+    if t.contains(":") { t } else { "minecraft:${t}" }
+}
+
+/// Converts a sprite ID (`"ns:item/lock"`) to its client resource ID (`"ns:textures/item/lock.png"`).
+pub fn sprite_id_to_texture_res(id: str) -> str {
+    let norm: str = normalize_identifier(id)
+    let c_opt: Option<u64> = try { .Some(norm.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = c_opt else { return "minecraft:textures/item/barrier.png".clone() }
+    let ns: str = norm[0u64..ci].clone()
+    let path: str = norm[(ci + 1u64)..norm.len()].clone()
+    "${ns}:textures/${path}.png"
+}
+
+/// Converts a sprite ID (`"ns:item/lock"`) to its matching item ID (`"ns:lock"`) when under `item/`.
+pub fn sprite_id_to_item_id(id: str) -> str {
+    let norm: str = normalize_identifier(id)
+    let c_opt: Option<u64> = try { .Some(norm.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(ci) = c_opt else { return "".clone() }
+    let ns: str = norm[0u64..ci].clone()
+    let path: str = norm[(ci + 1u64)..norm.len()].clone()
+    if path.starts_with("item/") && path.len() > 5u64 {
+        let rest: str = path[5u64..path.len()].clone()
+        return "${ns}:${rest}"
+    }
+    if path.starts_with("block/") && path.len() > 6u64 {
+        let rest: str = path[6u64..path.len()].clone()
+        return "${ns}:${rest}"
+    }
+    norm
+}
+
+/// Formats a float with up to 2 decimal places (trimmed trailing zeros, matching `0.05` step).
+pub fn format_float_short(v: f32) -> str {
+    if !v.is_finite() { return "0".clone() }
+    let neg: bool = v < 0.0f32
+    let av: f64 = if neg { -v.to_f64() } else { v.to_f64() }
+    let scaled: i64 = (av * 100.0f64 + 0.5f64).to_i64()
+    let whole: i64 = scaled / 100i64
+    let frac: i64 = scaled % 100i64
+    let sign: str = if neg && scaled > 0i64 { "-".clone() } else { "".clone() }
+    if frac == 0i64 {
+        "${sign}${whole}"
+    } else if frac % 10i64 == 0i64 {
+        let d: i64 = frac / 10i64
+        "${sign}${whole}.${d}"
+    } else if frac < 10i64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+priv fn cfg_read_i64(key: str, def: i64, lo: i64, hi: i64, mut err: str) -> i64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() { return def }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if v < lo || v > hi {
+            if err.is_empty() { err = "${key} out of range: ${t}" }
+            if v < lo { lo } else { hi }
+        } else {
+            v
+        },
+        .None => {
+            if err.is_empty() { err = "${key} invalid integer: ${t}" }
+            def
+        },
+    }
+}
+
+priv fn cfg_read_i32(key: str, def: i32, lo: i32, hi: i32, mut err: str) -> i32 needs { marrow.Save } {
+    cfg_read_i64(key, def.to_i64(), lo.to_i64(), hi.to_i64(), mut err).to_i32()
+}
+
+priv fn cfg_read_bool(key: str, def: bool, mut err: str) -> bool needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() { return def }
+    if t == "true" || t == "1" { return true }
+    if t == "false" || t == "0" { return false }
+    if err.is_empty() { err = "${key} invalid boolean: ${t}" }
+    def
+}
+
+priv fn cfg_read_f32(key: str, def: f32, lo: f32, hi: f32, mut err: str) -> f32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() { return def }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(t)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    match parsed {
+        .Some(v) => if !v.is_finite() {
+            if err.is_empty() { err = "${key} non-finite float: ${t}" }
+            def
+        } else {
+            let fv: f32 = v.to_f32()
+            if fv < lo || fv > hi {
+                if err.is_empty() { err = "${key} out of range: ${t}" }
+                if fv < lo { lo } else { hi }
+            } else {
+                fv
+            }
+        },
+        .None => {
+            if err.is_empty() { err = "${key} invalid float: ${t}" }
+            def
+        },
+    }
+}
+
+priv fn cfg_read_ident(key: str, def: str, mut err: str) -> str needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
+    let t: str = raw.trim()
+    if t.is_empty() { return def.clone() }
+    if is_valid_identifier(t) {
+        normalize_identifier(t)
+    } else {
+        if err.is_empty() { err = "${key} invalid identifier: ${t}" }
+        def.clone()
+    }
+}
+
+/// Loads and validates `EdConfig` from `marrow.Save`, returning `(config, first_error)`.
+pub fn EdConfig.load_checked() -> (EdConfig, str) needs { marrow.Save } {
+    let c: EdConfig = EdConfig.defaults()
+    let err: str = "".clone()
+    c.drawer_capacity = cfg_read_i64("extendeddrawers.storage.drawerCapacity", c.drawer_capacity, 1i64, ED_I64_MAX, mut err)
+    c.compacting_capacity = cfg_read_i64("extendeddrawers.storage.compactingCapacity", c.compacting_capacity, 1i64, ED_I64_MAX, mut err)
+    c.stack_size_affects_capacity = cfg_read_bool("extendeddrawers.storage.stackSizeAffectsCapacity", c.stack_size_affects_capacity, mut err)
+    c.slot_count_affects_capacity = cfg_read_bool("extendeddrawers.storage.slotCountAffectsCapacity", c.slot_count_affects_capacity, mut err)
+    c.t1_multiplier = cfg_read_i32("extendeddrawers.storage.t1UpgradeMultiplier", c.t1_multiplier, 1i32, 2_147_483_647i32, mut err)
+    c.t2_multiplier = cfg_read_i32("extendeddrawers.storage.t2UpgradeMultiplier", c.t2_multiplier, 1i32, 2_147_483_647i32, mut err)
+    c.t3_multiplier = cfg_read_i32("extendeddrawers.storage.t3UpgradeMultiplier", c.t3_multiplier, 1i32, 2_147_483_647i32, mut err)
+    c.t4_multiplier = cfg_read_i32("extendeddrawers.storage.t4UpgradeMultiplier", c.t4_multiplier, 1i32, 2_147_483_647i32, mut err)
+
+    c.insert_all_time = cfg_read_i32("extendeddrawers.misc.insertAllTime", c.insert_all_time, 1i32, 20i32, mut err)
+    let fb_raw: str = marrow.Save.cfg_get("extendeddrawers.misc.frontBreakingBehaviour", "").trim()
+    if !fb_raw.is_empty() {
+        match breaking_parse(fb_raw) {
+            .Some(v) => { c.front_breaking = v },
+            .None => if err.is_empty() { err = "extendeddrawers.misc.frontBreakingBehaviour invalid: ${fb_raw}" },
+        }
+    }
+    let sb_raw: str = marrow.Save.cfg_get("extendeddrawers.misc.sideBreakingBehaviour", "").trim()
+    if !sb_raw.is_empty() {
+        match breaking_parse(sb_raw) {
+            .Some(v) => { c.side_breaking = v },
+            .None => if err.is_empty() { err = "extendeddrawers.misc.sideBreakingBehaviour invalid: ${sb_raw}" },
+        }
+    }
+    let cm_raw: str = marrow.Save.cfg_get("extendeddrawers.misc.cachingMode", "").trim()
+    if !cm_raw.is_empty() {
+        match caching_parse(cm_raw) {
+            .Some(v) => { c.caching_mode = v },
+            .None => if err.is_empty() { err = "extendeddrawers.misc.cachingMode invalid: ${cm_raw}" },
+        }
+    }
+    c.block_upgrade_removals_with_overflow = cfg_read_bool("extendeddrawers.misc.blockUpgradeRemovalsWithOverflow", c.block_upgrade_removals_with_overflow, mut err)
+    c.allow_recursion = cfg_read_bool("extendeddrawers.misc.allowRecursion", c.allow_recursion, mut err)
+    c.drawers_drop_contents_on_break = cfg_read_bool("extendeddrawers.misc.drawersDropContentsOnBreak", c.drawers_drop_contents_on_break, mut err)
+    c.drop_drawers_in_creative = cfg_read_bool("extendeddrawers.misc.dropDrawersInCreative", c.drop_drawers_in_creative, mut err)
+
+    c.item_render_distance = cfg_read_i32("extendeddrawers.client.itemRenderDistance", c.item_render_distance, 16i32, 256i32, mut err)
+    c.icon_render_distance = cfg_read_i32("extendeddrawers.client.iconRenderDistance", c.icon_render_distance, 16i32, 256i32, mut err)
+    c.text_render_distance = cfg_read_i32("extendeddrawers.client.textRenderDistance", c.text_render_distance, 16i32, 256i32, mut err)
+    c.display_empty_count = cfg_read_bool("extendeddrawers.client.displayEmptyCount", c.display_empty_count, mut err)
+    c.indicate_full_drawers = cfg_read_bool("extendeddrawers.client.indicateFullDrawers", c.indicate_full_drawers, mut err)
+
+    c.small_item_scale = cfg_read_f32("extendeddrawers.client.layout.smallItemScale", c.small_item_scale, 0.0f32, 2.0f32, mut err)
+    c.large_item_scale = cfg_read_f32("extendeddrawers.client.layout.largeItemScale", c.large_item_scale, 0.0f32, 2.0f32, mut err)
+    c.small_text_scale = cfg_read_f32("extendeddrawers.client.layout.smallTextScale", c.small_text_scale, 0.0f32, 2.0f32, mut err)
+    c.large_text_scale = cfg_read_f32("extendeddrawers.client.layout.largeTextScale", c.large_text_scale, 0.0f32, 2.0f32, mut err)
+    c.small_text_offset = cfg_read_f32("extendeddrawers.client.layout.smallTextOffset", c.small_text_offset, 0.5f32, 1.5f32, mut err)
+    c.large_text_offset = cfg_read_f32("extendeddrawers.client.layout.largeTextOffset", c.large_text_offset, 0.5f32, 1.5f32, mut err)
+
+    c.locked_icon = cfg_read_ident("extendeddrawers.client.icons.lockedIcon", c.locked_icon, mut err)
+    c.voiding_icon = cfg_read_ident("extendeddrawers.client.icons.voidingIcon", c.voiding_icon, mut err)
+    c.hidden_icon = cfg_read_ident("extendeddrawers.client.icons.hiddenIcon", c.hidden_icon, mut err)
+    c.duping_icon = cfg_read_ident("extendeddrawers.client.icons.dupingIcon", c.duping_icon, mut err)
+    (move c, move err)
+}
+
+/// Loads `EdConfig` from `marrow.Save`, clamping/defaulting any invalid entry.
+pub fn EdConfig.load_from_save() -> EdConfig needs { marrow.Save } {
+    let (c, _err): (EdConfig, str) = EdConfig.load_checked()
+    c
+}
+
+priv fn bstr(v: bool) -> str {
+    if v { "true".clone() } else { "false".clone() }
+}
+
+/// Persists all 31 config keys to `marrow.Save` (never writes transient UI state).
+pub fn EdConfig.save_to_store(c: EdConfig) needs { marrow.Save } {
+    marrow.Save.cfg_set("extendeddrawers.storage.drawerCapacity", "${c.drawer_capacity}")
+    marrow.Save.cfg_set("extendeddrawers.storage.compactingCapacity", "${c.compacting_capacity}")
+    marrow.Save.cfg_set("extendeddrawers.storage.stackSizeAffectsCapacity", bstr(c.stack_size_affects_capacity))
+    marrow.Save.cfg_set("extendeddrawers.storage.slotCountAffectsCapacity", bstr(c.slot_count_affects_capacity))
+    marrow.Save.cfg_set("extendeddrawers.storage.t1UpgradeMultiplier", "${c.t1_multiplier}")
+    marrow.Save.cfg_set("extendeddrawers.storage.t2UpgradeMultiplier", "${c.t2_multiplier}")
+    marrow.Save.cfg_set("extendeddrawers.storage.t3UpgradeMultiplier", "${c.t3_multiplier}")
+    marrow.Save.cfg_set("extendeddrawers.storage.t4UpgradeMultiplier", "${c.t4_multiplier}")
+
+    marrow.Save.cfg_set("extendeddrawers.misc.insertAllTime", "${c.insert_all_time}")
+    marrow.Save.cfg_set("extendeddrawers.misc.frontBreakingBehaviour", breaking_name(c.front_breaking))
+    marrow.Save.cfg_set("extendeddrawers.misc.sideBreakingBehaviour", breaking_name(c.side_breaking))
+    marrow.Save.cfg_set("extendeddrawers.misc.cachingMode", caching_name(c.caching_mode))
+    marrow.Save.cfg_set("extendeddrawers.misc.blockUpgradeRemovalsWithOverflow", bstr(c.block_upgrade_removals_with_overflow))
+    marrow.Save.cfg_set("extendeddrawers.misc.allowRecursion", bstr(c.allow_recursion))
+    marrow.Save.cfg_set("extendeddrawers.misc.drawersDropContentsOnBreak", bstr(c.drawers_drop_contents_on_break))
+    marrow.Save.cfg_set("extendeddrawers.misc.dropDrawersInCreative", bstr(c.drop_drawers_in_creative))
+
+    marrow.Save.cfg_set("extendeddrawers.client.itemRenderDistance", "${c.item_render_distance}")
+    marrow.Save.cfg_set("extendeddrawers.client.iconRenderDistance", "${c.icon_render_distance}")
+    marrow.Save.cfg_set("extendeddrawers.client.textRenderDistance", "${c.text_render_distance}")
+    marrow.Save.cfg_set("extendeddrawers.client.displayEmptyCount", bstr(c.display_empty_count))
+    marrow.Save.cfg_set("extendeddrawers.client.indicateFullDrawers", bstr(c.indicate_full_drawers))
+
+    marrow.Save.cfg_set("extendeddrawers.client.layout.smallItemScale", format_float_short(c.small_item_scale))
+    marrow.Save.cfg_set("extendeddrawers.client.layout.largeItemScale", format_float_short(c.large_item_scale))
+    marrow.Save.cfg_set("extendeddrawers.client.layout.smallTextScale", format_float_short(c.small_text_scale))
+    marrow.Save.cfg_set("extendeddrawers.client.layout.largeTextScale", format_float_short(c.large_text_scale))
+    marrow.Save.cfg_set("extendeddrawers.client.layout.smallTextOffset", format_float_short(c.small_text_offset))
+    marrow.Save.cfg_set("extendeddrawers.client.layout.largeTextOffset", format_float_short(c.large_text_offset))
+
+    marrow.Save.cfg_set("extendeddrawers.client.icons.lockedIcon", c.locked_icon)
+    marrow.Save.cfg_set("extendeddrawers.client.icons.voidingIcon", c.voiding_icon)
+    marrow.Save.cfg_set("extendeddrawers.client.icons.hiddenIcon", c.hidden_icon)
+    marrow.Save.cfg_set("extendeddrawers.client.icons.dupingIcon", c.duping_icon)
+}

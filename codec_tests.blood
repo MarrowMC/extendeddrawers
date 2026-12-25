@@ -1,0 +1,152 @@
+namespace extendeddrawers
+
+// Codec, security, compression-override JSON, `CopyLimiterRecipe`,
+// `NetC2s`/`NetS2c`, and command-parser tests.
+
+test "ed_save_roundtrip_and_corruption_rejection" {
+    let w: EdWorld = EdWorld.new()
+    let ms: EdMetaStore = EdMetaStore.new()
+    let lim_mid: u32 = ms.intern_limiter(420i64)
+    assert is_ed_meta_id(lim_mid)
+    assert ms.get_limiter(lim_mid) == .Some(420i64)
+
+    let d1: DrawerNode = DrawerNode.new(BlockCoord.new(-1i32, -10i32, 64i32, 20i32), .QuadDrawer, content.FACE_EAST, ATTACH_FLOOR)
+    d1.slots[2u64].item = ItemKey.new(content.id_hash_full("minecraft:diamond"), 12u32)
+    d1.slots[2u64].amount = 123i64
+    d1.slots[2u64].settings.locked = true
+    d1.slots[2u64].settings.voiding = true
+    d1.slots[2u64].settings.upgrade = .T3
+    d1.slots[2u64].settings.has_limiter = true
+    d1.slots[2u64].settings.limiter_limit = 420i64
+    d1.slots[2u64].settings.limiter_meta = lim_mid
+    w.put_drawer(d1, .Simple)
+
+    let dc: DrawerNode = DrawerNode.new(BlockCoord.new(-1i32, -9i32, 64i32, 20i32), .CompactingDrawer, content.FACE_WEST, ATTACH_CEILING)
+    dc.comp.base_item = ItemKey.new(content.id_hash_full("minecraft:iron_nugget"), 0u32)
+    dc.comp.amount = 810i64
+    dc.comp.settings.duping = true
+    w.put_drawer(dc, .Simple)
+
+    let sh: ShadowDrawerNode = ShadowDrawerNode.new(BlockCoord.new(-1i32, -8i32, 64i32, 20i32), content.FACE_NORTH, ATTACH_WALL)
+    sh.item = ItemKey.new(content.id_hash_full("minecraft:diamond"), 12u32)
+    sh.hidden = true
+    w.put_shadow(sh, .Simple)
+    w.put_access_point(BlockCoord.new(-1i32, -10i32, 65i32, 20i32), .Simple)
+    w.put_connector(BlockCoord.new(-1i32, -10i32, 66i32, 20i32), .Simple)
+
+    let ext: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    p.set_key("minecraft:unbreakable", [10u8, 0u8])
+    if component.encode_patch_checked(p) is .Some(raw_p) {
+        ext.push((12u32, move raw_p))
+    }
+
+    let blob: Vec<u8> = encode_world_save(w, ms, ext)
+    let .Some((rw, rms, rext)) = decode_world_save(blob.view_of(), .Simple) else {
+        assert false; return
+    }
+    assert rw.drawers.len() == 2u64
+    assert rw.shadows.len() == 1u64
+    assert rw.access_points.len() == 1u64
+    assert rw.connectors.len() == 1u64
+    assert rw.graphs.len() == 1u64
+    assert rms.get_limiter(lim_mid) == .Some(420i64)
+    assert rext.len() == 1u64 && rext[0u64].0 == 12u32
+    let rd1: DrawerNode = rw.drawers[rw.find_drawer(d1.pos) ?? 0u64]
+    assert rd1.attach_face == ATTACH_FLOOR && rd1.facing == content.FACE_EAST
+    assert rd1.slots[2u64].amount == 123i64 && rd1.slots[2u64].settings.upgrade == .T3
+    assert rd1.slots[2u64].settings.limiter_limit == 420i64
+
+    // Every truncation and single-bit flip must fail closed.
+    assert decode_world_save([], .Simple).is_none()
+    assert decode_world_save(blob.view_of()[0u64..(blob.len() - 1u64)], .Simple).is_none()
+    assert decode_world_save(blob.view_of()[0u64..10u64], .Simple).is_none()
+    let bad: Vec<u8> = Vec.with_capacity<u8>(blob.len())
+    let i: u64 = 0u64
+    while i < blob.len() { bad.push(blob[i]); i += 1u64 }
+    bad[0u64] = bad[0u64] ^ 1u8
+    assert decode_world_save(bad.view_of(), .Simple).is_none()
+    bad[0u64] = bad[0u64] ^ 1u8
+    bad[blob.len() / 2u64] = bad[blob.len() / 2u64] ^ 0x80u8
+    assert decode_world_save(bad.view_of(), .Simple).is_none()
+
+    // Drawer item MCP1 component round-trip.
+    let dmid: u32 = ms.intern_drawer(d1)
+    assert dmid != 0u32 && ms.has_drawer_contents(dmid)
+    let .Some(dec) = ms.get_drawer_contents(dmid) else { assert false; return }
+    assert dec.slots.len() == 4u64 && dec.slots[2u64].amount == 123i64
+    let cmid: u32 = ms.intern_drawer(dc)
+    assert cmid != 0u32 && ms.has_drawer_contents(cmid)
+    let .Some(cdec) = ms.get_compacting_contents(cmid) else { assert false; return }
+    assert cdec.slots.len() == 1u64 && cdec.slots[0u64].amount == 810i64
+    // Empty drawer produces meta_id 0.
+    assert ms.intern_drawer(DrawerNode.new(d1.pos, .SingleDrawer, content.FACE_NORTH, ATTACH_WALL)) == 0u32
+}
+
+test "ed_net_packets_copy_limiter_json_and_commands" {
+    // C2S validation.
+    let ok1: Vec<u8> = encode_c2s(.SetLimiter { slot: 0u8, limit: 64i64 })
+    assert decode_c2s(ok1.view_of()) == .Some(.SetLimiter { slot: 0u8, limit: 64i64 })
+    let ok2: Vec<u8> = encode_c2s(.SetLimiter { slot: 40u8, limit: -1i64 })
+    assert decode_c2s(ok2.view_of()) == .Some(.SetLimiter { slot: 40u8, limit: -1i64 })
+    let ok3: Vec<u8> = encode_c2s(.SetLimiter { slot: 8u8, limit: ED_I64_MAX })
+    assert decode_c2s(ok3.view_of()) == .Some(.SetLimiter { slot: 8u8, limit: ED_I64_MAX })
+    // Reject non-hotbar slot 9, slot 39, limit 0, limit -2, trailing byte, empty.
+    assert decode_c2s(encode_c2s(.SetLimiter { slot: 9u8, limit: 10i64 }).view_of()).is_none()
+    assert decode_c2s(encode_c2s(.SetLimiter { slot: 39u8, limit: 10i64 }).view_of()).is_none()
+    assert decode_c2s(encode_c2s(.SetLimiter { slot: 0u8, limit: 0i64 }).view_of()).is_none()
+    assert decode_c2s(encode_c2s(.SetLimiter { slot: 0u8, limit: -2i64 }).view_of()).is_none()
+    assert decode_c2s([1u8, 0u8, 1u8]).is_none()
+    assert decode_c2s([2u8, 0u8]).is_none()
+    assert decode_c2s([99u8]).is_none()
+    assert decode_c2s([]).is_none()
+
+    // S2C open limiter + compression sync round-trip.
+    let s2c: Vec<u8> = encode_s2c_open_limiter(40u8, .Some(256i64), "Capacity Limiter")
+    let .Some((sl, lv, tt)) = decode_s2c_open_limiter(s2c.view_of()) else { assert false; return }
+    assert sl == 40u8 && lv == .Some(256i64) && tt == "Capacity Limiter"
+
+    // CopyLimiterRecipe.
+    let ids: IdCatalog = IdCatalog.new()
+    let ms: EdMetaStore = EdMetaStore.new()
+    let lm: u32 = ms.intern_limiter(128i64)
+    let lh: u64 = ids.item_hash(.Limiter)
+    let set_s: EdStack = EdStack.new(lh, lm, 64u16, 1i64)
+    let unset_s: EdStack = EdStack.new(lh, 0u32, 64u16, 1i64)
+    let emp: EdStack = EdStack.empty()
+    assert eval_copy_limiter([unset_s, emp, set_s], ids, ms) == .Some((128i64, 2u64))
+    assert eval_copy_limiter([set_s, set_s], ids, ms).is_none()
+    assert eval_copy_limiter([unset_s, unset_s], ids, ms).is_none()
+    assert eval_copy_limiter([set_s, unset_s, unset_s], ids, ms).is_none()
+    assert eval_copy_limiter([set_s, EdStack.new(ids.item_hash(.Lock), 0u32, 64u16, 1i64)], ids, ms).is_none()
+
+    // Compression override JSON parser.
+    let clay: [u8] = "{\n  \"clay_ball\": 1,\n  \"clay\": 4\n}"
+    let .Some(cl) = parse_compression_override_json(clay, ids.air) else { assert false; return }
+    assert cl.steps.len() == 2u64
+    assert cl.steps[0u64].item.item_hash == content.id_hash_full("minecraft:clay_ball")
+    assert cl.steps[1u64].size == 4i64
+    assert parse_compression_override_json("{\"air\": 1}", ids.air).is_none()
+    assert parse_compression_override_json("{\"clay\": 4, \"clay_ball\": 1}", ids.air).is_none()
+    assert parse_compression_override_json("{\"clay_ball\": 0}", ids.air).is_none()
+    assert parse_compression_override_json("{\"clay_ball\": -1}", ids.air).is_none()
+    assert parse_compression_override_json("{\"clay_ball\": 1, \"clay_ball\": 4}", ids.air).is_none()
+    assert parse_compression_override_json("{}", ids.air).is_none()
+    assert parse_compression_override_json("{\"BAD\": 1}", ids.air).is_none()
+    assert parse_compression_override_json("{\"clay_ball\": 1,}", ids.air).is_none()
+
+    // Commands & limiter text.
+    assert parse_ed_command("extended_drawers reload", 0i32, 0i32, 0i32) == .Reload
+    assert ed_command_perm(.Reload) == 3u8
+    assert parse_ed_command("/extended_drawers config", 0i32, 0i32, 0i32) == .OpenConfig
+    assert parse_ed_command("drawercache ~1 64 ~-2 update force", 10i32, 64i32, 5i32) == .CacheUpdate { x: 11i32, y: 64i32, z: 3i32, force: true }
+    assert ed_command_perm(.CachePrint { x: 0i32, y: 0i32, z: 0i32 }) == 2u8
+    assert parse_ed_command("gamemode creative", 0i32, 0i32, 0i32) == .NotOurs
+    assert parse_limiter_text("1") == .Some(1i64)
+    assert parse_limiter_text("9223372036854775807") == .Some(ED_I64_MAX)
+    assert parse_limiter_text("9223372036854775808").is_none()
+    assert parse_limiter_text("0").is_none()
+    assert parse_limiter_text("-5").is_none()
+    assert parse_limiter_text("12a").is_none()
+    assert parse_limiter_text("").is_none()
+}

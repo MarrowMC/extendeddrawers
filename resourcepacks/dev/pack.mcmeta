@@ -1,0 +1,11 @@
+{
+  "pack": {
+    "min_format": 104,
+    "max_format": 104,
+    "description": "Original programmer art"
+  },
+  "marrow": {
+    "title": "ED: Programmer Art",
+    "activation": "optional"
+  }
+}

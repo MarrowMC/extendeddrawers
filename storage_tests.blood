@@ -1,0 +1,250 @@
+namespace extendeddrawers
+
+// Unit & property tests for IDs, 12-way geometry, `MCNT` defs, config,
+// `DrawerSlot`, `CompactingStorage`, 64-bit overflow safety, comparator math,
+// and `@budget(max_heap_allocs: 0)` hot paths.
+
+@budget(max_heap_allocs: 0)
+priv fn qrot(q: [f32; 4], v: [f64; 3]) -> [f64; 3] {
+    let qx: f64 = q[0u64].to_f64()
+    let qy: f64 = q[1u64].to_f64()
+    let qz: f64 = q[2u64].to_f64()
+    let qw: f64 = q[3u64].to_f64()
+    let vx: f64 = v[0u64]
+    let vy: f64 = v[1u64]
+    let vz: f64 = v[2u64]
+    let tx: f64 = 2.0f64 * (qy * vz - qz * vy)
+    let ty: f64 = 2.0f64 * (qz * vx - qx * vz)
+    let tz: f64 = 2.0f64 * (qx * vy - qy * vx)
+    [
+        vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn near(a: f64, b: f64) -> bool {
+    let d: f64 = if a > b { a - b } else { b - a }
+    d < 0.0001f64
+}
+
+test "ed_defs_and_catalog_counts" {
+    let raw: Vec<u8> = build_content_defs()
+    assert raw.len() > 128u64
+    let ids: IdCatalog = IdCatalog.new()
+    let i: u32 = 0u32
+    while i < ED_BLOCK_COUNT {
+        let k: BlockKind = block_kind_at(i)
+        let h: u64 = ids.block_hash(k)
+        assert h != 0u64
+        assert ids.find_block(h) == .Some(k)
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < ED_ITEM_COUNT {
+        let k: ItemKind = item_kind_at(j)
+        let h: u64 = ids.item_hash(k)
+        assert h != 0u64
+        assert ids.find_item(h) == .Some(k)
+        j += 1u32
+    }
+    assert ids.upgrade_of(ids.item_hash(.T1Upgrade)) == .T1
+    assert ids.upgrade_of(ids.item_hash(.T4Upgrade)) == .T4
+    assert ids.upgrade_of(ids.item_hash(.CreativeUpgrade)) == .Creative
+    assert ids.upgrade_of(ids.item_hash(.Lock)) == .None
+    assert ids.is_vanilla_shulker(content.id_hash_full("minecraft:purple_shulker_box"))
+    assert !ids.is_vanilla_shulker(content.id_hash_full("minecraft:chest"))
+}
+
+test "ed_12_way_basis_quat_and_uv_consistency" {
+    let af: u8 = 0u8
+    while af < 3u8 {
+        let f: u8 = content.FACE_NORTH
+        while f <= content.FACE_EAST {
+            let (r, u, o): ([f64; 3], [f64; 3], [f64; 3]) = face_basis(f, af)
+            let q: [f32; 4] = face_quat(f, af)
+            let qr: [f64; 3] = qrot(q, [1.0f64, 0.0f64, 0.0f64])
+            let qu: [f64; 3] = qrot(q, [0.0f64, 1.0f64, 0.0f64])
+            let qo: [f64; 3] = qrot(q, [0.0f64, 0.0f64, 1.0f64])
+            let k: u64 = 0u64
+            while k < 3u64 {
+                assert near(qr[k], r[k])
+                assert near(qu[k], u[k])
+                assert near(qo[k], o[k])
+                k += 1u64
+            }
+            // Round-trip a point on the front face: local (lx=-0.25, ly=+0.25) -> UV (0.25, 0.25) (top-left).
+            let pos: BlockCoord = BlockCoord.new(0i32, 0i32, 0i32, 0i32)
+            let wp: [f64; 3] = face_local_to_world(pos, f, af, -0.25f64, 0.25f64, 0.0f64)
+            let fdir: u8 = front_direction(f, af)
+            let .Some((uvx, uvy)) = calc_face_uv(wp[0u64].to_f32(), wp[1u64].to_f32(), wp[2u64].to_f32(), fdir, f, af) else {
+                assert false; return
+            }
+            assert near(uvx.to_f64(), 0.25f64)
+            assert near(uvy.to_f64(), 0.25f64)
+            assert drawer_slot_at_uv(4u8, uvx, uvy) == 0u64
+            // Non-front face returns None.
+            let other: u8 = if fdir == 0u8 { 1u8 } else { 0u8 }
+            assert calc_face_uv(0.5f32, 0.5f32, 0.5f32, other, f, af).is_none()
+            f += 1u8
+        }
+        af += 1u8
+    }
+    // Look-angle AttachFace mapping (vanilla getNearestLookingDirection().getOpposite()).
+    assert attach_face_from_look(0.0f32, 0.0f32) == ATTACH_WALL
+    assert attach_face_from_look(0.0f32, 60.0f32) == ATTACH_FLOOR
+    assert attach_face_from_look(0.0f32, -60.0f32) == ATTACH_CEILING
+    assert attach_face_from_look(45.0f32, 40.0f32) == ATTACH_FLOOR // sin(40)=0.643 > cos(45)*cos(40)=0.542
+    assert attach_face_from_look(0.0f32, 40.0f32) == ATTACH_WALL   // sin(40)=0.643 < cos(40)=0.766
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_slot_roundtrip(cfg: EdConfig, dia: ItemKey) -> i64 {
+    let s: DrawerSlot = DrawerSlot.empty()
+    let ins: InsertOutcome = s.insert(EdStack.of_key(dia, 64u16, 100i64), 1u8, false, true, false, cfg)
+    let ext: ExtractOutcome = s.extract(dia, 37i64, false)
+    ins.accepted - ext.extracted + s.amount
+}
+
+test "ed_drawer_slot_overflow_modifiers_and_zero_alloc" {
+    let cfg: EdConfig = EdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let dia: ItemKey = ItemKey.new(content.id_hash_full("minecraft:diamond"), 0u32)
+    let pearl: ItemKey = ItemKey.new(content.id_hash_full("minecraft:ender_pearl"), 0u32)
+
+    assert hot_slot_roundtrip(cfg, dia) == 126i64
+
+    // Slot count scaling: 1024 / 1, / 2, / 4.
+    let s: DrawerSlot = DrawerSlot.empty()
+    assert s.capacity(1u8, cfg) == 1024i64
+    assert s.capacity(2u8, cfg) == 512i64
+    assert s.capacity(4u8, cfg) == 256i64
+
+    // Stack size scaling on empty slot insert (ender pearl max_stack=16 -> 256).
+    let cfg_ss: EdConfig = EdConfig.defaults()
+    cfg_ss.stack_size_affects_capacity = true
+    let sp: DrawerSlot = DrawerSlot.empty()
+    let rp: InsertOutcome = sp.insert(EdStack.of_key(pearl, 16u16, 500i64), 1u8, false, true, false, cfg_ss)
+    assert rp.accepted == 256i64 && sp.amount == 256i64 && sp.is_full(1u8, cfg_ss)
+
+    // Locked empty slot blocks automation, allows manual lock_override.
+    let sl: DrawerSlot = DrawerSlot.empty()
+    sl.set_locked(true)
+    assert sl.insert(EdStack.of_key(dia, 64u16, 5i64), 1u8, false, true, false, cfg).accepted == 0i64
+    assert sl.insert(EdStack.of_key(dia, 64u16, 5i64), 1u8, true, true, false, cfg).accepted == 5i64
+    assert sl.extract(dia, 5i64, false).extracted == 5i64
+    assert sl.item == dia && sl.amount == 0i64
+    sl.set_locked(false)
+    assert sl.item.is_blank()
+
+    // Overflow-safe huge capacity + Creative upgrade + Limiter + Voiding + Duping.
+    let cfg_big: EdConfig = EdConfig.defaults()
+    cfg_big.drawer_capacity = ED_I64_MAX
+    cfg_big.t4_multiplier = 2_000_000_000i32
+    let sb: DrawerSlot = DrawerSlot.empty()
+    sb.settings.upgrade = .T4
+    assert sb.capacity(1u8, cfg_big) == ED_I64_MAX
+    sb.settings.upgrade = .Creative
+    assert sb.capacity(1u8, cfg) == ED_I64_MAX
+    let _ = sb.insert(EdStack.of_key(dia, 64u16, 2000i64), 1u8, false, true, false, cfg)
+    // Removing creative upgrade blocked when overflow protection is on.
+    let fail_u: ModChangeResult = sb.change_upgrade(.None, 0u32, 1u8, cfg, ids)
+    assert !fail_u.ok && fail_u.fail == .OverflowUpgrade && sb.settings.upgrade == .Creative
+    // Installing limiter=500 blocked when overflow protection is on.
+    let fail_l: ModChangeResult = sb.change_limiter(true, 500i64, 0u32, 1u8, cfg, ids)
+    assert !fail_l.ok && fail_l.fail == .OverflowLimiter && !sb.settings.has_limiter
+    // With overflow protection off, limiter=500 ejects exact 1500 excess.
+    let cfg_eject: EdConfig = EdConfig.defaults()
+    cfg_eject.block_upgrade_removals_with_overflow = false
+    let ok_l: ModChangeResult = sb.change_limiter(true, 500i64, 0u32, 1u8, cfg_eject, ids)
+    assert ok_l.ok && sb.amount == 500i64 && ok_l.excess.len() == 1u64 && ok_l.excess[0u64].count == 1500i64
+
+    // Voiding accepts all and reports exact voided count.
+    sb.settings.voiding = true
+    let rv: InsertOutcome = sb.insert(EdStack.of_key(dia, 64u16, 40i64), 1u8, false, true, false, cfg)
+    assert rv.accepted == 40i64 && rv.stored_base == 0i64 && rv.voided_base == 40i64 && sb.amount == 500i64
+
+    // Duping drains true amount first, keeps item, returns requested max_amount.
+    sb.settings.duping = true
+    assert sb.reported_amount() == ED_I64_MAX
+    let rd: ExtractOutcome = sb.extract(dia, 600i64, false)
+    assert rd.extracted == 600i64 && rd.real_removed == 500i64 && sb.amount == 0i64 && sb.item == dia
+}
+
+test "ed_compacting_storage_tiers_creative_overflow_and_excess" {
+    let cfg: EdConfig = EdConfig.defaults()
+    let ids: IdCatalog = IdCatalog.new()
+    let ic: ItemCatalog = ItemCatalog.new()
+    let cm: CompressionManager = CompressionManager.new()
+    let nug: ItemKey = ItemKey.new(content.id_hash_full("minecraft:iron_nugget"), 0u32)
+    let ing: ItemKey = ItemKey.new(content.id_hash_full("minecraft:iron_ingot"), 0u32)
+    let blk: ItemKey = ItemKey.new(content.id_hash_full("minecraft:iron_block"), 0u32)
+    let steps: Vec<CompressionStep> = Vec.new<CompressionStep>()
+    steps.push(CompressionStep { item: nug, size: 1i64 })
+    steps.push(CompressionStep { item: ing, size: 9i64 })
+    steps.push(CompressionStep { item: blk, size: 81i64 })
+    cm.add_ladder(CompressionLadder { steps: move steps })
+
+    let cs: CompactingStorage = CompactingStorage.empty()
+    let r1: InsertOutcome = cs.insert_slot(0u64, EdStack.of_key(ing, 64u16, 9i64), true, true, false, cfg, cm, ic)
+    assert r1.accepted == 9i64 && cs.amount == 81i64 && cs.active_count == 3u8
+    assert cs.slot_true_amount(0u64) == 81i64
+    assert cs.slot_true_amount(1u64) == 9i64
+    assert cs.slot_true_amount(2u64) == 1i64
+    assert cs.capacity(cfg) == 1024i64 * 81i64
+
+    // Creative upgrade must saturate to ED_I64_MAX (never overflow negative when * 81!).
+    cs.settings.upgrade = .Creative
+    assert cs.capacity(cfg) == ED_I64_MAX
+    assert cs.slot_capacity(2u64, cfg) == ED_I64_MAX / 81i64
+    cs.settings.upgrade = .None
+
+    // Extract 1 nugget -> 0 blocks, 8 ingots, 80 nuggets.
+    let e1: ExtractOutcome = cs.extract_any(nug, 1i64, false)
+    assert e1.extracted == 1i64 && cs.amount == 80i64
+    assert cs.slot_true_amount(2u64) == 0i64 && cs.slot_true_amount(1u64) == 8i64 && cs.slot_true_amount(0u64) == 80i64
+
+    // Limiter eject with non-multiple remainder: 80 -> 10 ejects 70 = 7 ingots + 7 nuggets!
+    let cfg_ej: EdConfig = EdConfig.defaults()
+    cfg_ej.block_upgrade_removals_with_overflow = false
+    let lr: ModChangeResult = cs.change_limiter(true, 10i64, 0u32, cfg_ej, ids)
+    assert lr.ok && cs.amount == 10i64
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < lr.excess.len() {
+        let ex: EdStack = lr.excess[i]
+        let mul: i64 = if ex.key == blk { 81i64 } else if ex.key == ing { 9i64 } else { 1i64 }
+        sum += ex.count * mul
+        i += 1u64
+    }
+    assert sum == 70i64
+
+    // Inserting 1 block into a blank compacting drawer with limiter=5 (no void) must NOT bind!
+    let cs2: CompactingStorage = CompactingStorage.empty()
+    cs2.settings.has_limiter = true
+    cs2.settings.limiter_limit = 5i64
+    let r2: InsertOutcome = cs2.insert_any(EdStack.of_key(blk, 64u16, 1i64), true, true, false, cfg, cm, ic)
+    assert r2.accepted == 0i64 && cs2.is_blank() && cs2.active_count == 3u8
+
+    // Voiding into compacting drawer with limiter=5 and 1 ingot (9) stores 5, voids 4.
+    cs2.settings.voiding = true
+    let r3: InsertOutcome = cs2.insert_any(EdStack.of_key(ing, 64u16, 1i64), true, true, false, cfg, cm, ic)
+    assert r3.accepted == 1i64 && r3.stored_base == 5i64 && r3.voided_base == 4i64 && cs2.amount == 5i64
+
+    // choose_ladder_positions for 1, 2, 3, 5.
+    assert choose_ladder_positions(1u64, 0u64).1 == 1u8
+    assert choose_ladder_positions(2u64, 1u64).1 == 2u8
+    let (p5a, c5a): ([u64; 3], u8) = choose_ladder_positions(5u64, 0u64)
+    assert c5a == 3u8 && p5a[0u64] == 0u64 && p5a[2u64] == 2u64
+    let (p5b, _): ([u64; 3], u8) = choose_ladder_positions(5u64, 4u64)
+    assert p5b[0u64] == 2u64 && p5b[2u64] == 4u64
+    let (p5c, _): ([u64; 3], u8) = choose_ladder_positions(5u64, 3u64)
+    assert p5c[0u64] == 2u64 && p5c[2u64] == 4u64
+
+    // Comparator math: 0 -> 0, 1/1024 -> 1, 512/1024 -> 8, 1024/1024 -> 15.
+    let a0: RedstoneAccum = RedstoneAccum.new(); a0.add(0i64, 1024i64); assert a0.finish() == 0u8
+    let a1: RedstoneAccum = RedstoneAccum.new(); a1.add(1i64, 1024i64); assert a1.finish() == 1u8
+    let a2: RedstoneAccum = RedstoneAccum.new(); a2.add(512i64, 1024i64); assert a2.finish() == 8u8
+    let a3: RedstoneAccum = RedstoneAccum.new(); a3.add(1024i64, 1024i64); assert a3.finish() == 15u8
+}

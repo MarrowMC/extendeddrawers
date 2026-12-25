@@ -1,0 +1,898 @@
+namespace extendeddrawers
+
+// Core identifiers, catalog, geometry, 12-way AttachFace/Facing transforms,
+// and saturating 64-bit arithmetic for Extended Drawers (unofficial Marrow port).
+
+/// Marrow mod identifier (matches `marrow.blood` `id` and repository name).
+pub const ED_MOD_ID: str = "extendeddrawers"
+/// Upstream Minecraft resource namespace for `assets/`, `data/`, and `MCNT`.
+pub const ED_NS: str = "extended_drawers"
+/// Creative tab path (`extended_drawers:main`).
+pub const ED_TAB_PATH: str = "main"
+/// Creative tab title translation key.
+pub const ED_TAB_TITLE_KEY: str = "itemGroup.extended_drawers.main"
+/// Creative tab icon item path (`extended_drawers:shadow_drawer`).
+pub const ED_TAB_ICON_PATH: str = "shadow_drawer"
+/// Custom `MBSP` enum property path for `AttachFace` (`floor,wall,ceiling`).
+pub const ED_PROP_FACE: str = "face"
+
+/// Total registered block count.
+pub const ED_BLOCK_COUNT: u32 = 7u32
+/// Total registered standalone (non-block) item count.
+pub const ED_ITEM_COUNT: u32 = 9u32
+/// Maximum slot count on a standard drawer (`quad_drawer`).
+pub const ED_MAX_SLOTS: u64 = 4u64
+/// Maximum tier count on a compacting drawer.
+pub const ED_COMP_SLOTS: u64 = 3u64
+
+/// `AttachFace.FLOOR` enum ordinal (front faces `UP`).
+pub const ATTACH_FLOOR: u8 = 0u8
+/// `AttachFace.WALL` enum ordinal (front faces horizontal `facing`, default).
+pub const ATTACH_WALL: u8 = 1u8
+/// `AttachFace.CEILING` enum ordinal (front faces `DOWN`).
+pub const ATTACH_CEILING: u8 = 2u8
+
+/// Maximum signed 64-bit integer (`Long.MAX_VALUE`).
+pub const ED_I64_MAX: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+/// Maximum signed 32-bit integer (`Integer.MAX_VALUE`).
+pub const ED_I32_MAX: i64 = 2_147_483_647i64
+/// Sentinel limiter value meaning no limit (`LimiterLimitComponent.NO_LIMIT`).
+pub const ED_NO_LIMIT: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+/// Sentinel `ShadowDrawerNode.count_cache` value meaning uncomputed.
+pub const ED_COUNT_UNSET: i64 = -1i64
+/// Sentinel `ShadowDrawerNode.count_cache` value meaning infinite (duping slot).
+pub const ED_INFINITE_MARKER: i64 = -2i64
+/// Invalid `MCP1` metadata sentinel.
+pub const ED_META_INVALID: u32 = 0xFFFF_FFFFu32
+/// Vanilla player offhand inventory slot index.
+pub const ED_OFFHAND_SLOT: u8 = 40u8
+
+/// Exact `1 / sqrt(2)` for 90-degree unit quaternions.
+priv const INV_SQRT2: f32 = 0.70710678f32
+priv const PI_F64: f64 = 3.14159265358979323846f64
+priv const TWO_PI_F64: f64 = 6.28318530717958647692f64
+priv const HALF_PI_F64: f64 = 1.57079632679489661923f64
+priv const DEG_TO_RAD: f64 = 0.01745329251994329577f64
+
+/// All 7 Extended Drawers block kinds in exact creative-tab order.
+@derive(Copy, Eq)
+pub enum BlockKind {
+    /// 1-slot wooden drawer (`extended_drawers:single_drawer`).
+    SingleDrawer
+    /// 2-slot horizontal wooden drawer (`extended_drawers:double_drawer`).
+    DoubleDrawer
+    /// 4-slot 2x2 wooden drawer (`extended_drawers:quad_drawer`).
+    QuadDrawer
+    /// Passive network bridge block (`extended_drawers:connector`).
+    Connector
+    /// Filtered virtual network view drawer (`extended_drawers:shadow_drawer`).
+    ShadowDrawer
+    /// 1-to-3-tier auto-compacting drawer (`extended_drawers:compacting_drawer`).
+    CompactingDrawer
+    /// Whole-network insertion, toggle, and automation endpoint (`extended_drawers:access_point`).
+    AccessPoint
+}
+
+/// All 9 Extended Drawers standalone item kinds in exact creative-tab order.
+@derive(Copy, Eq)
+pub enum ItemKind {
+    /// Tier 1 capacity upgrade (`extended_drawers:t1_upgrade`).
+    T1Upgrade
+    /// Tier 2 capacity upgrade (`extended_drawers:t2_upgrade`).
+    T2Upgrade
+    /// Tier 3 capacity upgrade (`extended_drawers:t3_upgrade`).
+    T3Upgrade
+    /// Tier 4 capacity upgrade (`extended_drawers:t4_upgrade`).
+    T4Upgrade
+    /// Creative unlimited capacity upgrade (`extended_drawers:creative_upgrade`).
+    CreativeUpgrade
+    /// Crafting component (`extended_drawers:upgrade_frame`).
+    UpgradeFrame
+    /// Lock toggle item (`extended_drawers:lock`).
+    Lock
+    /// Configurable capacity limiter (`extended_drawers:limiter`).
+    Limiter
+    /// Creative duplication-mode toggle wand (`extended_drawers:dupe_wand`).
+    DupeWand
+}
+
+/// Installed capacity upgrade tier on a drawer slot or compacting drawer.
+@derive(Copy, Eq)
+pub enum UpgradeTier {
+    /// No upgrade installed.
+    None
+    /// Tier 1 upgrade (default 2x).
+    T1
+    /// Tier 2 upgrade (default 4x).
+    T2
+    /// Tier 3 upgrade (default 8x).
+    T3
+    /// Tier 4 upgrade (default 16x).
+    T4
+    /// Creative upgrade (`Long.MAX_VALUE`).
+    Creative
+}
+
+/// Encodes an `UpgradeTier` to a compact byte (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn upgrade_tier_to_u8(t: UpgradeTier) -> u8 {
+    match t {
+        .None => 0u8,
+        .T1 => 1u8,
+        .T2 => 2u8,
+        .T3 => 3u8,
+        .T4 => 4u8,
+        .Creative => 5u8,
+    }
+}
+
+/// Decodes a compact byte (`0..=5`) into an `UpgradeTier`.
+@budget(max_heap_allocs: 0)
+pub fn upgrade_tier_from_u8(b: u8) -> Option<UpgradeTier> {
+    match b {
+        0u8 => .Some(.None),
+        1u8 => .Some(.T1),
+        2u8 => .Some(.T2),
+        3u8 => .Some(.T3),
+        4u8 => .Some(.T4),
+        5u8 => .Some(.Creative),
+        _ => .None,
+    }
+}
+
+/// Returns the English display name for an `UpgradeTier` (used as tooltip fallback).
+pub fn upgrade_tier_name(t: UpgradeTier) -> str {
+    match t {
+        .None => "".clone(),
+        .T1 => "Drawer Upgrade I".clone(),
+        .T2 => "Drawer Upgrade II".clone(),
+        .T3 => "Drawer Upgrade III".clone(),
+        .T4 => "Drawer Upgrade IV".clone(),
+        .Creative => "Creative Drawer Upgrade".clone(),
+    }
+}
+
+/// Returns the `BlockKind` for registration index `0..7`.
+@budget(max_heap_allocs: 0)
+pub fn block_kind_at(idx: u32) -> BlockKind {
+    match idx {
+        0u32 => .SingleDrawer,
+        1u32 => .DoubleDrawer,
+        2u32 => .QuadDrawer,
+        3u32 => .Connector,
+        4u32 => .ShadowDrawer,
+        5u32 => .CompactingDrawer,
+        _ => .AccessPoint,
+    }
+}
+
+/// Encodes a `BlockKind` to its registration index `0..=6`.
+@budget(max_heap_allocs: 0)
+pub fn block_kind_to_u8(k: BlockKind) -> u8 {
+    match k {
+        .SingleDrawer => 0u8,
+        .DoubleDrawer => 1u8,
+        .QuadDrawer => 2u8,
+        .Connector => 3u8,
+        .ShadowDrawer => 4u8,
+        .CompactingDrawer => 5u8,
+        .AccessPoint => 6u8,
+    }
+}
+
+/// Decodes a `BlockKind` from `0..=6`.
+@budget(max_heap_allocs: 0)
+pub fn block_kind_from_u8(b: u8) -> Option<BlockKind> {
+    if b < 7u8 { .Some(block_kind_at(b.to_u32())) } else { .None }
+}
+
+/// Returns the registry path (without namespace) for `k`.
+pub fn block_path(k: BlockKind) -> str {
+    match k {
+        .SingleDrawer => "single_drawer".clone(),
+        .DoubleDrawer => "double_drawer".clone(),
+        .QuadDrawer => "quad_drawer".clone(),
+        .Connector => "connector".clone(),
+        .ShadowDrawer => "shadow_drawer".clone(),
+        .CompactingDrawer => "compacting_drawer".clone(),
+        .AccessPoint => "access_point".clone(),
+    }
+}
+
+/// Returns `true` when `k` is a `StorageDrawerBlock` (single, double, quad, or compacting).
+@budget(max_heap_allocs: 0)
+pub fn block_is_storage_drawer(k: BlockKind) -> bool {
+    k == .SingleDrawer || k == .DoubleDrawer || k == .QuadDrawer || k == .CompactingDrawer
+}
+
+/// Returns `true` when `k` is a standard (non-compacting) drawer.
+@budget(max_heap_allocs: 0)
+pub fn block_is_standard_drawer(k: BlockKind) -> bool {
+    k == .SingleDrawer || k == .DoubleDrawer || k == .QuadDrawer
+}
+
+/// Returns `true` when `k` uses `DrawerItem` (all 5 drawer blocks, excluding connector and access point).
+@budget(max_heap_allocs: 0)
+pub fn block_is_drawer_item(k: BlockKind) -> bool {
+    block_is_storage_drawer(k) || k == .ShadowDrawer
+}
+
+/// Returns the standard slot count (`1`, `2`, `4`) for standard drawers, or `0` otherwise.
+@budget(max_heap_allocs: 0)
+pub fn block_standard_slots(k: BlockKind) -> u8 {
+    match k {
+        .SingleDrawer => 1u8,
+        .DoubleDrawer => 2u8,
+        .QuadDrawer => 4u8,
+        _ => 0u8,
+    }
+}
+
+/// Returns the `ItemKind` for standalone registration index `0..9`.
+@budget(max_heap_allocs: 0)
+pub fn item_kind_at(idx: u32) -> ItemKind {
+    match idx {
+        0u32 => .T1Upgrade,
+        1u32 => .T2Upgrade,
+        2u32 => .T3Upgrade,
+        3u32 => .T4Upgrade,
+        4u32 => .CreativeUpgrade,
+        5u32 => .UpgradeFrame,
+        6u32 => .Lock,
+        7u32 => .Limiter,
+        _ => .DupeWand,
+    }
+}
+
+/// Returns the registry path (without namespace) for standalone item `k`.
+pub fn item_path(k: ItemKind) -> str {
+    match k {
+        .T1Upgrade => "t1_upgrade".clone(),
+        .T2Upgrade => "t2_upgrade".clone(),
+        .T3Upgrade => "t3_upgrade".clone(),
+        .T4Upgrade => "t4_upgrade".clone(),
+        .CreativeUpgrade => "creative_upgrade".clone(),
+        .UpgradeFrame => "upgrade_frame".clone(),
+        .Lock => "lock".clone(),
+        .Limiter => "limiter".clone(),
+        .DupeWand => "dupe_wand".clone(),
+    }
+}
+
+/// Dimension-qualified integer block coordinate.
+@derive(Copy, Eq)
+pub struct BlockCoord {
+    /// Dimension ID (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Constructs a `BlockCoord`.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.new(dim: i32, x: i32, y: i32, z: i32) -> BlockCoord {
+    BlockCoord { dim, x, y, z }
+}
+
+/// Returns the neighbor coordinate one step along canonical `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.offset(c: BlockCoord, face: u8) -> BlockCoord {
+    let (dx, dy, dz): (i32, i32, i32) = face_step(face)
+    BlockCoord { dim: c.dim, x: c.x + dx, y: c.y + dy, z: c.z + dz }
+}
+
+/// Returns `true` when `a` and `b` share a face in the same dimension.
+@budget(max_heap_allocs: 0)
+pub fn BlockCoord.is_adjacent(a: BlockCoord, b: BlockCoord) -> bool {
+    if a.dim != b.dim { return false }
+    let dx: i64 = a.x.to_i64() - b.x.to_i64()
+    let dy: i64 = a.y.to_i64() - b.y.to_i64()
+    let dz: i64 = a.z.to_i64() - b.z.to_i64()
+    let ax: i64 = if dx < 0i64 { -dx } else { dx }
+    let ay: i64 = if dy < 0i64 { -dy } else { dy }
+    let az: i64 = if dz < 0i64 { -dz } else { dz }
+    ax + ay + az == 1i64
+}
+
+/// Formats `c` as `"x, y, z"` matching `BlockPos.toShortString()`.
+pub fn BlockCoord.short_str(c: BlockCoord) -> str {
+    "${c.x}, ${c.y}, ${c.z}"
+}
+
+/// Deterministic total ordering on `BlockCoord`.
+@budget(max_heap_allocs: 0)
+pub fn coord_cmp(a: BlockCoord, b: BlockCoord) -> Ordering {
+    if a.dim < b.dim { return .Less }
+    if a.dim > b.dim { return .Greater }
+    if a.x < b.x { return .Less }
+    if a.x > b.x { return .Greater }
+    if a.y < b.y { return .Less }
+    if a.y > b.y { return .Greater }
+    if a.z < b.z { return .Less }
+    if a.z > b.z { return .Greater }
+    .Equal
+}
+
+/// Immutable item identity (`ItemVariant` equivalent: canonical `xxh64` + `MCP1` `meta_id`).
+@derive(Copy, Eq)
+pub struct ItemKey {
+    /// Canonical `xxh64("ns:path", 0)` (`0` when blank).
+    pub item_hash: u64
+    /// Interned `MCP1` component patch ID (`0` when default or blank).
+    pub meta_id: u32
+}
+
+/// Returns the blank `ItemKey`.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.blank() -> ItemKey {
+    ItemKey { item_hash: 0u64, meta_id: 0u32 }
+}
+
+/// Constructs a normalized `ItemKey` (forces `meta_id = 0` when `item_hash == 0`).
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.new(item_hash: u64, meta_id: u32) -> ItemKey {
+    if item_hash == 0u64 || meta_id == ED_META_INVALID {
+        ItemKey { item_hash: 0u64, meta_id: 0u32 }
+    } else {
+        ItemKey { item_hash, meta_id }
+    }
+}
+
+/// Returns `true` when this `ItemKey` is blank/air.
+@budget(max_heap_allocs: 0)
+pub fn ItemKey.is_blank(k: ItemKey) -> bool {
+    k.item_hash == 0u64
+}
+
+/// Counted item stack with known default max stack size (`1..=255`).
+@derive(Copy, Eq)
+pub struct EdStack {
+    /// Item identity (`item_hash`, `meta_id`).
+    pub key: ItemKey
+    /// Maximum stack size (`1..=255`, defaults to `64`).
+    pub max_stack: u16
+    /// Non-negative count (`0` when empty).
+    pub count: i64
+}
+
+/// Returns an empty `EdStack`.
+@budget(max_heap_allocs: 0)
+pub fn EdStack.empty() -> EdStack {
+    EdStack { key: ItemKey.blank(), max_stack: 64u16, count: 0i64 }
+}
+
+/// Constructs a normalized `EdStack` (empty if `item_hash == 0` or `count <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn EdStack.new(item_hash: u64, meta_id: u32, max_stack: u16, count: i64) -> EdStack {
+    if item_hash == 0u64 || count <= 0i64 || meta_id == ED_META_INVALID {
+        return EdStack.empty()
+    }
+    let ms: u16 = if max_stack == 0u16 { 64u16 } else if max_stack > 255u16 { 255u16 } else { max_stack }
+    EdStack { key: ItemKey { item_hash, meta_id }, max_stack: ms, count }
+}
+
+/// Constructs an `EdStack` from an `ItemKey`.
+@budget(max_heap_allocs: 0)
+pub fn EdStack.of_key(key: ItemKey, max_stack: u16, count: i64) -> EdStack {
+    EdStack.new(key.item_hash, key.meta_id, max_stack, count)
+}
+
+/// Returns `true` when `s` is empty.
+@budget(max_heap_allocs: 0)
+pub fn EdStack.is_empty(s: EdStack) -> bool {
+    s.key.item_hash == 0u64 || s.count <= 0i64
+}
+
+/// Returns `true` when `a` and `b` share the exact same `(item_hash, meta_id)`.
+@budget(max_heap_allocs: 0)
+pub fn EdStack.same_item(a: EdStack, b: EdStack) -> bool {
+    !a.key.is_blank() && a.key == b.key
+}
+
+/// Saturating addition for non-negative `i64` values (clamped to `[0, ED_I64_MAX]`).
+@budget(max_heap_allocs: 0)
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    let ca: i64 = if a < 0i64 { 0i64 } else { a }
+    let cb: i64 = if b < 0i64 { 0i64 } else { b }
+    if cb > ED_I64_MAX - ca { ED_I64_MAX } else { ca + cb }
+}
+
+/// Saturating multiplication for non-negative `i64` values (clamped to `[0, ED_I64_MAX]`).
+@budget(max_heap_allocs: 0)
+pub fn sat_mul_i64(a: i64, b: i64) -> i64 {
+    if a <= 0i64 || b <= 0i64 { return 0i64 }
+    if a > ED_I64_MAX / b { ED_I64_MAX } else { a * b }
+}
+
+/// Precomputed canonical `xxh64` hashes for all Extended Drawers IDs, tags, and recipes.
+@derive(Copy, Eq)
+pub struct IdCatalog {
+    /// Block (and matching block-item) hashes indexed by `block_kind_to_u8`.
+    pub blocks: [u64; 7]
+    /// Standalone item hashes indexed by `0..9`.
+    pub items: [u64; 9]
+    /// `extended_drawers:toggle/lock` item tag hash.
+    pub tag_toggle_lock: u64
+    /// `extended_drawers:toggle/voiding` item tag hash.
+    pub tag_toggle_voiding: u64
+    /// `extended_drawers:toggle/hidden` item tag hash.
+    pub tag_toggle_hidden: u64
+    /// `extended_drawers:toggle/duping` item tag hash.
+    pub tag_toggle_duping: u64
+    /// `extended_drawers:upgrade` item tag hash.
+    pub tag_upgrade: u64
+    /// `extended_drawers:drawers` item tag hash.
+    pub tag_drawers: u64
+    /// `minecraft:shulker_boxes` tag hash.
+    pub tag_mc_shulker_boxes: u64
+    /// `c:shulker_boxes` tag hash.
+    pub tag_c_shulker_boxes: u64
+    /// `extended_drawers:copy_limiter` custom crafting recipe hash.
+    pub recipe_copy_limiter: u64
+    /// `minecraft:air` hash.
+    pub air: u64
+    /// All 17 vanilla shulker box item hashes (fast-path container-nesting guard).
+    pub shulker_boxes: [u64; 17]
+    /// Default `minecraft:lava_bucket` hash.
+    pub lava_bucket: u64
+    /// Default `minecraft:ink_sac` hash.
+    pub ink_sac: u64
+    /// Default `minecraft:black_dye` hash.
+    pub black_dye: u64
+}
+
+/// Builds the static `IdCatalog`.
+pub fn IdCatalog.new() -> IdCatalog {
+    let blocks: [u64; 7] = [0u64; 7]
+    let i: u32 = 0u32
+    while i < ED_BLOCK_COUNT {
+        blocks[i.to_u64()] = content.id_hash(ED_NS, block_path(block_kind_at(i)))
+        i += 1u32
+    }
+    let items: [u64; 9] = [0u64; 9]
+    let j: u32 = 0u32
+    while j < ED_ITEM_COUNT {
+        items[j.to_u64()] = content.id_hash(ED_NS, item_path(item_kind_at(j)))
+        j += 1u32
+    }
+    let sb: [u64; 17] = [
+        content.id_hash_full("minecraft:shulker_box"),
+        content.id_hash_full("minecraft:white_shulker_box"),
+        content.id_hash_full("minecraft:orange_shulker_box"),
+        content.id_hash_full("minecraft:magenta_shulker_box"),
+        content.id_hash_full("minecraft:light_blue_shulker_box"),
+        content.id_hash_full("minecraft:yellow_shulker_box"),
+        content.id_hash_full("minecraft:lime_shulker_box"),
+        content.id_hash_full("minecraft:pink_shulker_box"),
+        content.id_hash_full("minecraft:gray_shulker_box"),
+        content.id_hash_full("minecraft:light_gray_shulker_box"),
+        content.id_hash_full("minecraft:cyan_shulker_box"),
+        content.id_hash_full("minecraft:purple_shulker_box"),
+        content.id_hash_full("minecraft:blue_shulker_box"),
+        content.id_hash_full("minecraft:brown_shulker_box"),
+        content.id_hash_full("minecraft:green_shulker_box"),
+        content.id_hash_full("minecraft:red_shulker_box"),
+        content.id_hash_full("minecraft:black_shulker_box"),
+    ]
+    IdCatalog {
+        blocks,
+        items,
+        tag_toggle_lock: content.id_hash(ED_NS, "toggle/lock"),
+        tag_toggle_voiding: content.id_hash(ED_NS, "toggle/voiding"),
+        tag_toggle_hidden: content.id_hash(ED_NS, "toggle/hidden"),
+        tag_toggle_duping: content.id_hash(ED_NS, "toggle/duping"),
+        tag_upgrade: content.id_hash(ED_NS, "upgrade"),
+        tag_drawers: content.id_hash(ED_NS, "drawers"),
+        tag_mc_shulker_boxes: content.id_hash_full("minecraft:shulker_boxes"),
+        tag_c_shulker_boxes: content.id_hash_full("c:shulker_boxes"),
+        recipe_copy_limiter: content.id_hash(ED_NS, "copy_limiter"),
+        air: content.id_hash_full("minecraft:air"),
+        shulker_boxes: sb,
+        lava_bucket: content.id_hash_full("minecraft:lava_bucket"),
+        ink_sac: content.id_hash_full("minecraft:ink_sac"),
+        black_dye: content.id_hash_full("minecraft:black_dye"),
+    }
+}
+
+/// Returns the canonical `xxh64` for block `k`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.block_hash(ids: IdCatalog, k: BlockKind) -> u64 {
+    ids.blocks[block_kind_to_u8(k).to_u64()]
+}
+
+/// Returns the canonical `xxh64` for standalone item `k`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.item_hash(ids: IdCatalog, k: ItemKind) -> u64 {
+    match k {
+        .T1Upgrade => ids.items[0u64],
+        .T2Upgrade => ids.items[1u64],
+        .T3Upgrade => ids.items[2u64],
+        .T4Upgrade => ids.items[3u64],
+        .CreativeUpgrade => ids.items[4u64],
+        .UpgradeFrame => ids.items[5u64],
+        .Lock => ids.items[6u64],
+        .Limiter => ids.items[7u64],
+        .DupeWand => ids.items[8u64],
+    }
+}
+
+/// Returns the canonical `xxh64` for `tier` (`0` for `.None`).
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.upgrade_hash(ids: IdCatalog, tier: UpgradeTier) -> u64 {
+    match tier {
+        .None => 0u64,
+        .T1 => ids.items[0u64],
+        .T2 => ids.items[1u64],
+        .T3 => ids.items[2u64],
+        .T4 => ids.items[3u64],
+        .Creative => ids.items[4u64],
+    }
+}
+
+/// Looks up a `BlockKind` by canonical `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.find_block(ids: IdCatalog, h: u64) -> Option<BlockKind> {
+    if h == 0u64 { return .None }
+    let i: u32 = 0u32
+    while i < ED_BLOCK_COUNT {
+        if ids.blocks[i.to_u64()] == h { return .Some(block_kind_at(i)) }
+        i += 1u32
+    }
+    .None
+}
+
+/// Looks up a standalone `ItemKind` by canonical `xxh64`.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.find_item(ids: IdCatalog, h: u64) -> Option<ItemKind> {
+    if h == 0u64 { return .None }
+    let i: u32 = 0u32
+    while i < ED_ITEM_COUNT {
+        if ids.items[i.to_u64()] == h { return .Some(item_kind_at(i)) }
+        i += 1u32
+    }
+    .None
+}
+
+/// Returns the `UpgradeTier` for `h` (`.None` if not an upgrade item).
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.upgrade_of(ids: IdCatalog, h: u64) -> UpgradeTier {
+    if h == 0u64 { return .None }
+    if h == ids.items[0u64] { return .T1 }
+    if h == ids.items[1u64] { return .T2 }
+    if h == ids.items[2u64] { return .T3 }
+    if h == ids.items[3u64] { return .T4 }
+    if h == ids.items[4u64] { return .Creative }
+    .None
+}
+
+/// Returns `true` when `h` matches any of the 17 vanilla shulker box items.
+@budget(max_heap_allocs: 0)
+pub fn IdCatalog.is_vanilla_shulker(ids: IdCatalog, h: u64) -> bool {
+    if h == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < 17u64 {
+        if ids.shulker_boxes[i] == h { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the full `"extended_drawers:<path>"` string for a mod block or item hash.
+pub fn IdCatalog.mod_id_str(ids: IdCatalog, h: u64) -> Option<str> {
+    if ids.find_block(h) is .Some(bk) {
+        let p: str = block_path(bk)
+        return .Some("extended_drawers:${p}")
+    }
+    if ids.find_item(h) is .Some(ik) {
+        let p: str = item_path(ik)
+        return .Some("extended_drawers:${p}")
+    }
+    .None
+}
+
+/// Returns the default English display name for a mod block or item hash.
+pub fn IdCatalog.mod_display_name(ids: IdCatalog, h: u64) -> Option<str> {
+    if ids.find_block(h) is .Some(bk) {
+        let s: str = match bk {
+            .SingleDrawer => "Drawer".clone(),
+            .DoubleDrawer => "Double Drawer".clone(),
+            .QuadDrawer => "Quad Drawer".clone(),
+            .Connector => "Drawer Connector".clone(),
+            .ShadowDrawer => "Shadow Drawer".clone(),
+            .CompactingDrawer => "Compacting Drawer".clone(),
+            .AccessPoint => "Drawer Access Point".clone(),
+        }
+        return .Some(s)
+    }
+    if ids.find_item(h) is .Some(ik) {
+        let s: str = match ik {
+            .T1Upgrade => "Drawer Upgrade I".clone(),
+            .T2Upgrade => "Drawer Upgrade II".clone(),
+            .T3Upgrade => "Drawer Upgrade III".clone(),
+            .T4Upgrade => "Drawer Upgrade IV".clone(),
+            .CreativeUpgrade => "Creative Drawer Upgrade".clone(),
+            .UpgradeFrame => "Upgrade Frame".clone(),
+            .Lock => "Drawer Lock".clone(),
+            .Limiter => "Capacity Limiter".clone(),
+            .DupeWand => "Duplication Wand".clone(),
+        }
+        return .Some(s)
+    }
+    .None
+}
+
+/// Returns `true` when `face` is a horizontal direction (`NORTH=2..=EAST=5`).
+@budget(max_heap_allocs: 0)
+pub fn is_horiz_face(face: u8) -> bool {
+    face >= content.FACE_NORTH && face <= content.FACE_EAST
+}
+
+/// Returns `true` when `af` is a valid `ATTACH_*` ordinal (`0..=2`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_attach(af: u8) -> bool {
+    af <= ATTACH_CEILING
+}
+
+/// Returns the unit integer step `(dx, dy, dz)` for canonical `face` (`0..=5`).
+@budget(max_heap_allocs: 0)
+pub fn face_step(face: u8) -> (i32, i32, i32) {
+    match face {
+        0u8 => (0i32, -1i32, 0i32),
+        1u8 => (0i32, 1i32, 0i32),
+        2u8 => (0i32, 0i32, -1i32),
+        3u8 => (0i32, 0i32, 1i32),
+        4u8 => (-1i32, 0i32, 0i32),
+        5u8 => (1i32, 0i32, 0i32),
+        _ => (0i32, 0i32, 0i32),
+    }
+}
+
+/// Returns the lowercase blockstate property name for a horizontal facing.
+pub fn horiz_face_name(face: u8) -> str {
+    match face {
+        3u8 => "south".clone(),
+        4u8 => "west".clone(),
+        5u8 => "east".clone(),
+        _ => "north".clone(),
+    }
+}
+
+/// Returns the lowercase blockstate property name for an `ATTACH_*` value.
+pub fn attach_face_name(af: u8) -> str {
+    match af {
+        0u8 => "floor".clone(),
+        2u8 => "ceiling".clone(),
+        _ => "wall".clone(),
+    }
+}
+
+/// Returns the outward front `Direction` (`0..=5`) for `(facing, attach_face)`.
+@budget(max_heap_allocs: 0)
+pub fn front_direction(facing: u8, attach_face: u8) -> u8 {
+    match attach_face {
+        0u8 => content.FACE_UP,
+        2u8 => content.FACE_DOWN,
+        _ => if is_horiz_face(facing) { facing } else { content.FACE_NORTH },
+    }
+}
+
+/// Returns `true` when `dir` is the outward front face of `(facing, attach_face)`.
+@budget(max_heap_allocs: 0)
+pub fn is_front_face(facing: u8, attach_face: u8, dir: u8) -> bool {
+    dir == front_direction(facing, attach_face)
+}
+
+/// Maps normalized sub-block hit coordinates `(hx, hy, hz)` in `[0, 1]` on `hit_face`
+/// to 2D front-face `(u, v)` (`u` = left-to-right, `v` = top-to-bottom), matching
+/// upstream `DrawerRaycastUtil.calculateFaceLocation` for all 12 orientations.
+@budget(max_heap_allocs: 0)
+pub fn calc_face_uv(
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    hit_face: u8,
+    facing: u8,
+    attach_face: u8,
+) -> Option<(f32, f32)> {
+    if !is_front_face(facing, attach_face, hit_face) {
+        return .None
+    }
+    if !hx.is_finite() || !hy.is_finite() || !hz.is_finite() {
+        return .None
+    }
+    if attach_face == ATTACH_WALL {
+        return match facing {
+            2u8 => .Some((1.0f32 - hx, 1.0f32 - hy)),
+            3u8 => .Some((hx, 1.0f32 - hy)),
+            5u8 => .Some((1.0f32 - hz, 1.0f32 - hy)),
+            4u8 => .Some((hz, 1.0f32 - hy)),
+            _ => .None,
+        }
+    }
+    if attach_face == ATTACH_FLOOR {
+        return match facing {
+            2u8 => .Some((1.0f32 - hx, 1.0f32 - hz)),
+            3u8 => .Some((hx, hz)),
+            5u8 => .Some((1.0f32 - hz, hx)),
+            4u8 => .Some((hz, 1.0f32 - hx)),
+            _ => .None,
+        }
+    }
+    if attach_face == ATTACH_CEILING {
+        return match facing {
+            2u8 => .Some((1.0f32 - hx, hz)),
+            3u8 => .Some((hx, 1.0f32 - hz)),
+            5u8 => .Some((1.0f32 - hz, 1.0f32 - hx)),
+            4u8 => .Some((hz, hx)),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// Returns the standard drawer slot index (`0..slots`) at front-face `(u, v)`.
+@budget(max_heap_allocs: 0)
+pub fn drawer_slot_at_uv(slots: u8, u: f32, v: f32) -> u64 {
+    match slots {
+        2u8 => if u < 0.5f32 { 0u64 } else { 1u64 },
+        4u8 => if v < 0.5f32 {
+            if u < 0.5f32 { 0u64 } else { 1u64 }
+        } else {
+            if u < 0.5f32 { 2u64 } else { 3u64 }
+        },
+        _ => 0u64,
+    }
+}
+
+/// Returns the compacting drawer slot index (`0..=2`) at front-face `(u, v)`
+/// matching upstream `CompactingDrawerBlock.getSlotIndex`.
+@budget(max_heap_allocs: 0)
+pub fn compacting_slot_at_uv(active_count: u8, u: f32, v: f32) -> u64 {
+    let ac: u8 = if active_count < 1u8 { 1u8 } else if active_count > 3u8 { 3u8 } else { active_count }
+    let top_slot: u64 = if ac == 3u8 { 1u64 } else { 0u64 }
+    let left_slot: u64 = match ac {
+        1u8 => 1u64,
+        2u8 => 2u64,
+        _ => 0u64,
+    }
+    let right_slot: u64 = if ac == 2u8 { 1u64 } else { 2u64 }
+    if v < 0.5f32 {
+        top_slot
+    } else if u < 0.5f32 {
+        left_slot
+    } else {
+        right_slot
+    }
+}
+
+/// Returns the orthonormal `(right, up, out)` basis vectors for `(facing, attach_face)`,
+/// matching upstream `AbstractDrawerBlockEntityRenderer.alignMatrices`.
+@budget(max_heap_allocs: 0)
+pub fn face_basis(facing: u8, attach_face: u8) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    if attach_face == ATTACH_FLOOR {
+        return match facing {
+            3u8 => ([1.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, -1.0f64], [0.0f64, 1.0f64, 0.0f64]),
+            5u8 => ([0.0f64, 0.0f64, -1.0f64], [-1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]),
+            4u8 => ([0.0f64, 0.0f64, 1.0f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64]),
+            _ => ([-1.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64], [0.0f64, 1.0f64, 0.0f64]),
+        }
+    }
+    if attach_face == ATTACH_CEILING {
+        return match facing {
+            3u8 => ([1.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64], [0.0f64, -1.0f64, 0.0f64]),
+            5u8 => ([0.0f64, 0.0f64, -1.0f64], [1.0f64, 0.0f64, 0.0f64], [0.0f64, -1.0f64, 0.0f64]),
+            4u8 => ([0.0f64, 0.0f64, 1.0f64], [-1.0f64, 0.0f64, 0.0f64], [0.0f64, -1.0f64, 0.0f64]),
+            _ => ([-1.0f64, 0.0f64, 0.0f64], [0.0f64, 0.0f64, -1.0f64], [0.0f64, -1.0f64, 0.0f64]),
+        }
+    }
+    match facing {
+        3u8 => ([1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, 1.0f64]),
+        5u8 => ([0.0f64, 0.0f64, -1.0f64], [0.0f64, 1.0f64, 0.0f64], [1.0f64, 0.0f64, 0.0f64]),
+        4u8 => ([0.0f64, 0.0f64, 1.0f64], [0.0f64, 1.0f64, 0.0f64], [-1.0f64, 0.0f64, 0.0f64]),
+        _ => ([-1.0f64, 0.0f64, 0.0f64], [0.0f64, 1.0f64, 0.0f64], [0.0f64, 0.0f64, -1.0f64]),
+    }
+}
+
+/// Converts face-centered local coordinates `(lx, ly, lz)` (`+X` right, `+Y` up,
+/// `+Z` outward from the block's front face plane) into world-space `[x, y, z]`.
+@budget(max_heap_allocs: 0)
+pub fn face_local_to_world(
+    pos: BlockCoord,
+    facing: u8,
+    attach_face: u8,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+) -> [f64; 3] {
+    let (r, u, o): ([f64; 3], [f64; 3], [f64; 3]) = face_basis(facing, attach_face)
+    let oz: f64 = 0.5f64 + lz
+    [
+        pos.x.to_f64() + 0.5f64 + r[0u64] * lx + u[0u64] * ly + o[0u64] * oz,
+        pos.y.to_f64() + 0.5f64 + r[1u64] * lx + u[1u64] * ly + o[1u64] * oz,
+        pos.z.to_f64() + 0.5f64 + r[2u64] * lx + u[2u64] * ly + o[2u64] * oz,
+    ]
+}
+
+/// Returns the unit quaternion `[qx, qy, qz, qw]` rotating local `(+X, +Y, +Z)` to
+/// `face_basis(facing, attach_face)` for all 12 `(facing, attach_face)` states.
+@budget(max_heap_allocs: 0)
+pub fn face_quat(facing: u8, attach_face: u8) -> [f32; 4] {
+    if attach_face == ATTACH_FLOOR {
+        return match facing {
+            3u8 => [-INV_SQRT2, 0.0f32, 0.0f32, INV_SQRT2],
+            5u8 => [-0.5f32, 0.5f32, 0.5f32, 0.5f32],
+            4u8 => [-0.5f32, -0.5f32, -0.5f32, 0.5f32],
+            _ => [0.0f32, INV_SQRT2, INV_SQRT2, 0.0f32],
+        }
+    }
+    if attach_face == ATTACH_CEILING {
+        return match facing {
+            3u8 => [INV_SQRT2, 0.0f32, 0.0f32, INV_SQRT2],
+            5u8 => [0.5f32, 0.5f32, -0.5f32, 0.5f32],
+            4u8 => [0.5f32, -0.5f32, 0.5f32, 0.5f32],
+            _ => [0.0f32, INV_SQRT2, -INV_SQRT2, 0.0f32],
+        }
+    }
+    match facing {
+        3u8 => [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        5u8 => [0.0f32, INV_SQRT2, 0.0f32, INV_SQRT2],
+        4u8 => [0.0f32, -INV_SQRT2, 0.0f32, INV_SQRT2],
+        _ => [0.0f32, 1.0f32, 0.0f32, 0.0f32],
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sin_rad(raw: f64) -> f64 {
+    let x: f64 = raw - ((raw / TWO_PI_F64).to_i64().to_f64()) * TWO_PI_F64
+    if x > PI_F64 { x -= TWO_PI_F64 }
+    if x < -PI_F64 { x += TWO_PI_F64 }
+    if x > HALF_PI_F64 { x = PI_F64 - x }
+    if x < -HALF_PI_F64 { x = -PI_F64 - x }
+    let x2: f64 = x * x
+    let x3: f64 = x * x2
+    let x5: f64 = x3 * x2
+    let x7: f64 = x5 * x2
+    let x9: f64 = x7 * x2
+    let x11: f64 = x9 * x2
+    x - x3 / 6.0f64 + x5 / 120.0f64 - x7 / 5040.0f64 + x9 / 362880.0f64 - x11 / 39916800.0f64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cos_rad(raw: f64) -> f64 {
+    sin_rad(raw + HALF_PI_F64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn abs_f64(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+/// Computes `AttachFace` from player `(yaw_deg, pitch_deg)` matching vanilla
+/// `context.getNearestLookingDirection().getOpposite()` in `StorageDrawerBlock.getStateForPlacement`.
+@budget(max_heap_allocs: 0)
+pub fn attach_face_from_look(yaw_deg: f32, pitch_deg: f32) -> u8 {
+    if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+        return ATTACH_WALL
+    }
+    let xr: f64 = pitch_deg.to_f64() * DEG_TO_RAD
+    let yr: f64 = (-yaw_deg.to_f64()) * DEG_TO_RAD
+    if abs_f64(xr) > 100000.0f64 || abs_f64(yr) > 100000.0f64 {
+        return ATTACH_WALL
+    }
+    let sx: f64 = sin_rad(xr)
+    let cx: f64 = cos_rad(xr)
+    let sy: f64 = abs_f64(sin_rad(yr))
+    let cy: f64 = abs_f64(cos_rad(yr))
+    let horiz: f64 = (if sy > cy { sy } else { cy }) * cx
+    let vert: f64 = abs_f64(sx)
+    if vert > horiz {
+        // Looking down (sx > 0) -> opposite is UP -> FLOOR; looking up -> CEILING.
+        if sx > 0.0f64 { ATTACH_FLOOR } else { ATTACH_CEILING }
+    } else {
+        ATTACH_WALL
+    }
+}

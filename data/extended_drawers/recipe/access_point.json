@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:cobblestone",
+    "D": "#extended_drawers:drawers",
+    "I": "minecraft:iron_ingot"
+  },
+  "pattern": [
+    "CIC",
+    "IDI",
+    "CIC"
+  ],
+  "result": {
+    "id": "extended_drawers:access_point"
+  }
+}

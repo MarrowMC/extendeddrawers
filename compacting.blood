@@ -1,0 +1,571 @@
+namespace extendeddrawers
+
+// `VCAT` v1 item metadata catalog, data-driven `compression_overrides` loader
+// (`data/<ns>/extended_drawers/compression_overrides/*.json`), and automatic
+// bidirectional 3x3 / 2x2 / 1x1 `CompressionLadder` discovery backed by
+// `marrow.WorldRead.match_crafting` (zero remainders, cycle-safe, overflow-safe).
+
+/// Datapack directory prefix scanned for compression override JSON files.
+pub const COMPRESSION_OVERRIDES_DIR: str = "extended_drawers/compression_overrides"
+/// Maximum steps allowed in a single `CompressionLadder`.
+pub const MAX_LADDER_STEPS: u64 = 16u64
+/// Maximum cached ladders retained in `CompressionManager`.
+pub const MAX_CACHED_LADDERS: u64 = 4096u64
+
+priv const VCAT_MAGIC: u32 = 0x5441_4356u32
+priv const VCAT_HDR: u64 = 16u64
+priv const VCAT_ENTRY: u64 = 20u64
+priv const VCAT_MAX_ENTRIES: u32 = 131_072u32
+priv const MAX_OVERRIDE_BYTES: u64 = 65_536u64
+priv const MAX_LISTING_BYTES: u64 = 262_144u64
+
+/// Cached item metadata decoded from `VCAT` v1.
+pub struct ItemCatalog {
+    /// Map from item `xxh64` to default `max_stack` (`1..=255`).
+    pub max_stack: Map<u64, u16>
+    /// Map from item `xxh64` to `"ns:path"` identifier.
+    pub id_str: Map<u64, str>
+    /// Map from item `xxh64` to display name.
+    pub display_name: Map<u64, str>
+    /// Last ingested `VCAT` hex string length.
+    pub last_vcat_len: u64
+    /// Last ingested `VCAT` hex string hash.
+    pub last_vcat_hash: u64
+}
+
+/// Creates an empty `ItemCatalog`.
+pub fn ItemCatalog.new() -> ItemCatalog {
+    ItemCatalog {
+        max_stack: Map.new<u64, u16>(),
+        id_str: Map.new<u64, str>(),
+        display_name: Map.new<u64, str>(),
+        last_vcat_len: 0u64,
+        last_vcat_hash: 0u64,
+    }
+}
+
+/// Returns the known default max stack size for `item_hash` (defaults to `64`).
+@budget(max_heap_allocs: 0)
+pub fn ItemCatalog.max_stack_of(ic: ItemCatalog, item_hash: u64) -> u16 {
+    if item_hash == 0u64 { return 64u16 }
+    match ic.max_stack.lookup(item_hash) {
+        .Some(ms) => if ms == 0u16 { 64u16 } else { ms },
+        .None => 64u16,
+    }
+}
+
+/// Returns the `"ns:path"` string for `item_hash` when known.
+pub fn ItemCatalog.id_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> str {
+    if ids.mod_id_str(item_hash) is .Some(s) { return s }
+    match ic.id_str.lookup(item_hash) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+/// Returns a display name for `item_hash` when known.
+pub fn ItemCatalog.name_of(ic: ItemCatalog, ids: IdCatalog, item_hash: u64) -> str {
+    if ids.mod_display_name(item_hash) is .Some(s) { return s }
+    match ic.display_name.lookup(item_hash) {
+        .Some(v) => if !v.is_empty() { return v },
+        .None => {},
+    }
+    let id: str = ic.id_of(ids, item_hash)
+    if !id.is_empty() { id } else { "Item".clone() }
+}
+
+/// Decodes a bounded hex string, failing closed on invalid input.
+pub fn decode_hex_bounded(hex: str, max_out_bytes: u64) -> Option<Vec<u8>> {
+    let n: u64 = hex.len()
+    if n == 0u64 || (n & 1u64) != 0u64 || (n / 2u64) > max_out_bytes {
+        return .None
+    }
+    prim.decode_hex_bytes(hex)
+}
+
+/// Parses raw `VCAT` v1 bytes into `ic`. Returns entries loaded, or `0` on malformed input.
+pub fn ItemCatalog.load_vcat(mut ic: ItemCatalog, raw: [u8]) -> u32 {
+    let n: u64 = raw.len()
+    if n < VCAT_HDR { return 0u32 }
+    if wire.get_u32_le(raw, 0u64) != VCAT_MAGIC || raw[4u64] != 1u8 { return 0u32 }
+    let count: u32 = wire.get_u32_le(raw, 8u64)
+    let total: u32 = wire.get_u32_le(raw, 12u64)
+    if count > VCAT_MAX_ENTRIES || total.to_u64() > n { return 0u32 }
+    let limit: u64 = total.to_u64()
+    let pos: u64 = VCAT_HDR
+    let loaded: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        if limit - pos < VCAT_ENTRY { break }
+        let kind: u8 = raw[pos]
+        let ms: u8 = raw[pos + 1u64]
+        let id_len: u64 = wire.get_u16_le(raw, pos + 2u64).to_u64()
+        let nm_len: u64 = wire.get_u16_le(raw, pos + 4u64).to_u64()
+        let tb_len: u64 = wire.get_u16_le(raw, pos + 6u64).to_u64()
+        let hash: u64 = wire.get_u64_le(raw, pos + 12u64)
+        let s0: u64 = pos + VCAT_ENTRY
+        if id_len > limit - s0 || nm_len > limit - (s0 + id_len) || tb_len > limit - (s0 + id_len + nm_len) {
+            break
+        }
+        if kind == 0u8 && hash != 0u64 && id_len > 0u64 {
+            let id_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(raw[s0..(s0 + id_len)])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if id_opt is .Some(id_s) {
+                let clamp_ms: u16 = if ms == 0u8 { 64u16 } else { ms.to_u16() }
+                ic.max_stack.insert(hash, clamp_ms)
+                ic.id_str.insert(hash, move id_s)
+                if nm_len > 0u64 {
+                    let nm_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(raw[(s0 + id_len)..(s0 + id_len + nm_len)])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if nm_opt is .Some(nm_s) {
+                        ic.display_name.insert(hash, move nm_s)
+                    }
+                }
+                loaded += 1u32
+            }
+        }
+        pos = s0 + id_len + nm_len + tb_len
+        i += 1u32
+    }
+    loaded
+}
+
+/// One step on a `CompressionLadder` (`size` is in units of the lowest step).
+@derive(Copy, Eq)
+pub struct CompressionStep {
+    /// Item variant at this tier.
+    pub item: ItemKey
+    /// Count of the first tier required for one of this tier (`1..=ED_I32_MAX`).
+    pub size: i64
+}
+
+/// Ordered bidirectional ladder of compression tiers (lowest tier first).
+pub struct CompressionLadder {
+    /// Ordered steps (`1..=MAX_LADDER_STEPS`), non-decreasing `size >= 1`.
+    pub steps: Vec<CompressionStep>
+}
+
+/// Creates a singleton ladder containing only `item` at size `1`.
+pub fn CompressionLadder.singleton(item: ItemKey) -> CompressionLadder {
+    let v: Vec<CompressionStep> = Vec.with_capacity<CompressionStep>(1u64)
+    v.push(CompressionStep { item, size: 1i64 })
+    CompressionLadder { steps: move v }
+}
+
+/// Returns a deep copy of `l`.
+pub fn CompressionLadder.clone_of(l: CompressionLadder) -> CompressionLadder {
+    let v: Vec<CompressionStep> = Vec.with_capacity<CompressionStep>(l.steps.len())
+    let i: u64 = 0u64
+    while i < l.steps.len() {
+        v.push(l.steps[i])
+        i += 1u64
+    }
+    CompressionLadder { steps: move v }
+}
+
+/// Returns the index of `item` in `l`, or `-1` if absent.
+@budget(max_heap_allocs: 0)
+pub fn CompressionLadder.position_of(l: CompressionLadder, item: ItemKey) -> i32 {
+    let i: u64 = 0u64
+    while i < l.steps.len() {
+        if l.steps[i].item == item { return i.to_i32() }
+        i += 1u64
+    }
+    -1i32
+}
+
+/// Chooses `1..=3` adjacent ladder indices around `start`, matching upstream
+/// `CompactingDrawerStorage.chooseLadderPositions`.
+@budget(max_heap_allocs: 0)
+pub fn choose_ladder_positions(size: u64, start: u64) -> ([u64; 3], u8) {
+    if size <= 1u64 {
+        return ([0u64, 0u64, 0u64], 1u8)
+    }
+    if size == 2u64 {
+        return ([0u64, 1u64, 0u64], 2u8)
+    }
+    let st: u64 = if start >= size { size - 1u64 } else { start }
+    if st == size - 1u64 {
+        return ([st - 2u64, st - 1u64, st], 3u8)
+    }
+    if st == size - 2u64 {
+        return ([st - 1u64, st, st + 1u64], 3u8)
+    }
+    ([st, st + 1u64, st + 2u64], 3u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn skip_ws(raw: [u8], start: u64) -> u64 {
+    let p: u64 = start
+    while p < raw.len() {
+        let b: u8 = raw[p]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    p
+}
+
+/// Parses a `compression_overrides/*.json` object (`{"clay_ball": 1, "clay": 4}`)
+/// preserving key order and validating upstream `CompressionLadder.CODEC` rules:
+/// no air, no duplicate keys, integer `size` in `1..=2147483647`, and non-decreasing order.
+pub fn parse_compression_override_json(raw: [u8], air_hash: u64) -> Option<CompressionLadder> {
+    if raw.len() < 2u64 || raw.len() > MAX_OVERRIDE_BYTES { return .None }
+    let p: u64 = skip_ws(raw, 0u64)
+    if p >= raw.len() || raw[p] != '{' { return .None }
+    p += 1u64
+    p = skip_ws(raw, p)
+    let steps: Vec<CompressionStep> = Vec.new<CompressionStep>()
+    let prev_size: i64 = 1i64
+    if p < raw.len() && raw[p] == '}' {
+        return .None
+    }
+    while p < raw.len() {
+        p = skip_ws(raw, p)
+        if p >= raw.len() || raw[p] != '"' { return .None }
+        p += 1u64
+        let ks: u64 = p
+        while p < raw.len() && raw[p] != '"' {
+            if raw[p] == '\\' || raw[p] < 0x20u8 { return .None }
+            p += 1u64
+        }
+        if p >= raw.len() || raw[p] != '"' { return .None }
+        let key_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(raw[ks..p])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(key_s) = key_opt else { return .None }
+        p += 1u64
+        if !is_valid_identifier(key_s) { return .None }
+        let norm: str = normalize_identifier(key_s)
+        let ih: u64 = content.id_hash_full(norm)
+        if ih == 0u64 || ih == air_hash { return .None }
+
+        p = skip_ws(raw, p)
+        if p >= raw.len() || raw[p] != ':' { return .None }
+        p += 1u64
+        p = skip_ws(raw, p)
+        if p >= raw.len() || raw[p] < '0' || raw[p] > '9' { return .None }
+        let val: i64 = 0i64
+        let digits: u64 = 0u64
+        while p < raw.len() && raw[p] >= '0' && raw[p] <= '9' {
+            let d: i64 = (raw[p] - '0').to_i64()
+            val = val * 10i64 + d
+            if val > ED_I32_MAX { return .None }
+            p += 1u64
+            digits += 1u64
+            if digits > 12u64 { return .None }
+        }
+        if val < 1i64 || val < prev_size { return .None }
+        // Require exact integer divisibility from the base step so slot compression stays exact.
+        if !steps.is_empty() {
+            let base_sz: i64 = steps[0u64].size
+            if base_sz <= 0i64 || val % base_sz != 0i64 { return .None }
+        }
+        let dup: bool = false
+        let di: u64 = 0u64
+        while di < steps.len() {
+            if steps[di].item.item_hash == ih { dup = true; break }
+            di += 1u64
+        }
+        if dup || steps.len() >= MAX_LADDER_STEPS { return .None }
+        steps.push(CompressionStep { item: ItemKey.new(ih, 0u32), size: val })
+        prev_size = val
+
+        p = skip_ws(raw, p)
+        if p >= raw.len() { return .None }
+        if raw[p] == ',' {
+            p += 1u64
+            continue
+        }
+        if raw[p] == '}' {
+            p += 1u64
+            p = skip_ws(raw, p)
+            if p != raw.len() || steps.is_empty() { return .None }
+            return .Some(CompressionLadder { steps: move steps })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Manages data-driven compression overrides and cached recipe-derived ladders.
+pub struct CompressionManager {
+    /// All known ladders (overrides first, then lazily built recipe ladders).
+    pub ladders: Vec<CompressionLadder>
+    /// Map from `item_hash` to ladder index (for `meta_id == 0` fast lookup).
+    pub plain_index: Map<u64, u64>
+    /// Number of override ladders loaded at the front of `ladders`.
+    pub override_count: u64
+    /// Last observed `Data.data_revision()` (`u64.MAX` forces initial load).
+    pub last_data_rev: u64
+}
+
+/// Creates an empty `CompressionManager`.
+pub fn CompressionManager.new() -> CompressionManager {
+    CompressionManager {
+        ladders: Vec.new<CompressionLadder>(),
+        plain_index: Map.new<u64, u64>(),
+        override_count: 0u64,
+        last_data_rev: std.u64.MAX,
+    }
+}
+
+/// Clears all cached ladders and overrides.
+pub fn CompressionManager.clear(mut cm: CompressionManager) {
+    cm.ladders.clear()
+    cm.plain_index = Map.new<u64, u64>()
+    cm.override_count = 0u64
+}
+
+/// Inserts a ladder and indexes every step (later inserts override earlier plain mappings).
+pub fn CompressionManager.add_ladder(mut cm: CompressionManager, ladder: CompressionLadder) {
+    if ladder.steps.is_empty() || cm.ladders.len() >= MAX_CACHED_LADDERS { return }
+    let idx: u64 = cm.ladders.len()
+    let i: u64 = 0u64
+    while i < ladder.steps.len() {
+        let st: CompressionStep = ladder.steps[i]
+        if st.item.meta_id == 0u32 && st.item.item_hash != 0u64 {
+            cm.plain_index.insert(st.item.item_hash, idx)
+        }
+        i += 1u64
+    }
+    cm.ladders.push(CompressionLadder.clone_of(ladder))
+}
+
+/// Looks up a cached ladder for `item` without querying crafting recipes.
+pub fn CompressionManager.lookup(cm: CompressionManager, item: ItemKey) -> Option<CompressionLadder> {
+    if item.is_blank() { return .Some(CompressionLadder.singleton(item)) }
+    if item.meta_id == 0u32 {
+        if cm.plain_index.lookup(item.item_hash) is .Some(idx) {
+            if idx < cm.ladders.len() && cm.ladders[idx].position_of(item) >= 0i32 {
+                return .Some(CompressionLadder.clone_of(cm.ladders[idx]))
+            }
+        }
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < cm.ladders.len() {
+        if cm.ladders[i].position_of(item) >= 0i32 {
+            return .Some(CompressionLadder.clone_of(cm.ladders[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns a cached ladder or a singleton fallback (pure, used by unit tests and client).
+pub fn CompressionManager.get_cached_or_singleton(cm: CompressionManager, item: ItemKey) -> CompressionLadder {
+    match cm.lookup(item) {
+        .Some(l) => l,
+        .None => CompressionLadder.singleton(item),
+    }
+}
+
+priv fn cmp_read_resource_top(domain: u8, id: str, depth: u32) -> Option<Vec<u8>> needs { marrow.Data } {
+    if depth == 0u32 { return .None }
+    let layer: u32 = depth - 1u32
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.Data.read_data_resource(domain, id, layer, mut probe)
+    if total <= 0i64 || total.to_u64() > MAX_OVERRIDE_BYTES { return .None }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total.to_u64())
+    let k: u64 = 0u64
+    while k < total.to_u64() { buf.push(0u8); k += 1u64 }
+    let got: i64 = marrow.Data.read_data_resource(domain, id, layer, mut buf.view_of_mut())
+    if got != total { return .None }
+    .Some(buf)
+}
+
+/// Reloads all `data/<ns>/extended_drawers/compression_overrides/*.json` resources
+/// from the server `ResourceManager` and clears stale recipe-derived ladders.
+/// Returns the number of valid override ladders loaded.
+pub fn CompressionManager.reload_from_data(mut cm: CompressionManager, air_hash: u64) -> u32 needs { marrow.Data, marrow.Core } {
+    cm.clear()
+    let probe: [u8; 0] = []
+    let total: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, COMPRESSION_OVERRIDES_DIR, ".json", mut probe)
+    if total <= 0i64 || total.to_u64() > MAX_LISTING_BYTES {
+        cm.last_data_rev = marrow.Data.data_revision()
+        return 0u32
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(total.to_u64())
+    let k: u64 = 0u64
+    while k < total.to_u64() { buf.push(0u8); k += 1u64 }
+    let got: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, COMPRESSION_OVERRIDES_DIR, ".json", mut buf.view_of_mut())
+    if got != total { return 0u32 }
+    let txt_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(buf.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(txt) = txt_opt else { return 0u32 }
+    let lines: Vec<str> = txt.lines()
+    let loaded: u32 = 0u32
+    let i: u64 = 0u64
+    while i < lines.len() && i < 1024u64 {
+        let line: str = lines[i].trim()
+        i += 1u64
+        if line.is_empty() { continue }
+        let tab_opt: Option<u64> = try { .Some(line.find("\t")?) } catch { NotFound { .. } => .None }
+        let .Some(ti) = tab_opt else { continue }
+        let id: str = line[0u64..ti].clone()
+        let ds: str = line[(ti + 1u64)..line.len()].trim()
+        let depth_opt: Option<u64> = try { .Some(std.num.parse_u64(ds)?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(depth) = depth_opt else { continue }
+        if depth == 0u64 || depth > 10000u64 { continue }
+        if cmp_read_resource_top(marrow.DATA_DOMAIN_SERVER, id, depth.to_u32()) is .Some(raw) {
+            match parse_compression_override_json(raw.view_of(), air_hash) {
+                .Some(lad) => {
+                    cm.add_ladder(lad)
+                    loaded += 1u32
+                }
+                .None => {
+                    marrow.Core.log(marrow.LogLevel.Warn, "ignoring invalid compression override ${id}")
+                }
+            }
+        }
+    }
+    cm.override_count = cm.ladders.len()
+    cm.last_data_rev = marrow.Data.data_revision()
+    loaded
+}
+
+priv fn cmp_match_uniform(dim: i32, item: ItemKey, size: u8) -> Option<(ItemKey, i64)> needs { marrow.WorldRead } {
+    if item.is_blank() || size == 0u8 || size > 3u8 { return .None }
+    let n: u64 = (size.to_u64()) * (size.to_u64())
+    let cell: marrow.StackHandle = marrow.StackHandle {
+        key: resource.key_from_bits(item.item_hash),
+        amount: 1i64,
+        aux_val: item.meta_id.to_u64(),
+    }
+    let grid: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    let rems: [marrow.StackHandle; 9] = [marrow.stack_handle_empty(); 9]
+    let i: u64 = 0u64
+    while i < n {
+        grid[i] = cell
+        i += 1u64
+    }
+    let res: marrow.StackHandle = marrow.WorldRead.match_crafting(dim, size, size, grid[0u64..n], mut rems[0u64..n])
+    if marrow.stack_handle_is_empty(res) || res.amount <= 0i64 { return .None }
+    // Reject recipes that produce crafting remainders (e.g. buckets/bottles).
+    let r: u64 = 0u64
+    while r < n {
+        if !marrow.stack_handle_is_empty(rems[r]) { return .None }
+        r += 1u64
+    }
+    let rm: u32 = (res.aux_val & 0xFFFF_FFFFu64).to_u32()
+    let rk: ItemKey = ItemKey.new(res.key.bits, rm)
+    if rk.is_blank() { return .None }
+    .Some((rk, res.amount))
+}
+
+priv fn cmp_find_compression(dim: i32, decomp: ItemKey) -> Option<(ItemKey, i64)> needs { marrow.WorldRead } {
+    let sizes: [u8; 3] = [3u8, 2u8, 1u8]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let sz: u8 = sizes[i]
+        let scale: i64 = (sz.to_i64()) * (sz.to_i64())
+        if cmp_match_uniform(dim, decomp, sz) is .Some((comp, comp_cnt)) {
+            if comp_cnt == 1i64 && comp != decomp {
+                if cmp_match_uniform(dim, comp, 1u8) is .Some((back, back_cnt)) {
+                    if back == decomp && back_cnt == scale {
+                        return .Some((comp, scale))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cmp_find_decompression(dim: i32, comp: ItemKey) -> Option<(ItemKey, i64)> needs { marrow.WorldRead } {
+    let .Some((decomp, decomp_cnt)) = cmp_match_uniform(dim, comp, 1u8) else { return .None }
+    if decomp == comp { return .None }
+    let sizes: [u8; 3] = [3u8, 2u8, 1u8]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let sz: u8 = sizes[i]
+        let scale: i64 = (sz.to_i64()) * (sz.to_i64())
+        if decomp_cnt == scale {
+            if cmp_match_uniform(dim, decomp, sz) is .Some((back, back_cnt)) {
+                if back == comp && back_cnt == 1i64 {
+                    return .Some((decomp, scale))
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cmp_vec_has_key(v: Vec<ItemKey>, k: ItemKey) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == k { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the `CompressionLadder` for `item`, building and caching it via
+/// `WorldRead.match_crafting` if not already cached. Also returns `true` when newly built
+/// (so callers can broadcast `CompressionRecipeSyncPayload` to clients).
+pub fn CompressionManager.get_or_build(
+    mut cm: CompressionManager,
+    item: ItemKey,
+    dim: i32,
+) -> (CompressionLadder, bool) needs { marrow.WorldRead } {
+    if item.is_blank() {
+        return (CompressionLadder.singleton(item), false)
+    }
+    if cm.lookup(item) is .Some(existing) {
+        return (existing, false)
+    }
+    // Walk down to the lowest tier (cycle-safe).
+    let visited_down: Vec<ItemKey> = Vec.new<ItemKey>()
+    let bottom: ItemKey = item
+    visited_down.push(bottom)
+    while visited_down.len() < MAX_LADDER_STEPS {
+        let .Some((lower, _scale)) = cmp_find_decompression(dim, bottom) else { break }
+        if cmp_vec_has_key(visited_down, lower) { break }
+        bottom = lower
+        visited_down.push(bottom)
+    }
+    // Walk up from bottom to build the ordered ladder (cycle-safe & overflow-safe).
+    let steps: Vec<CompressionStep> = Vec.new<CompressionStep>()
+    let visited_up: Vec<ItemKey> = Vec.new<ItemKey>()
+    let cur: ItemKey = bottom
+    let cur_size: i64 = 1i64
+    visited_up.push(cur)
+    steps.push(CompressionStep { item: cur, size: cur_size })
+    while steps.len() < MAX_LADDER_STEPS {
+        let .Some((upper, scale)) = cmp_find_compression(dim, cur) else { break }
+        if cmp_vec_has_key(visited_up, upper) { break }
+        if scale <= 0i64 || cur_size > ED_I32_MAX / scale { break }
+        cur = upper
+        cur_size = cur_size * scale
+        visited_up.push(cur)
+        steps.push(CompressionStep { item: cur, size: cur_size })
+    }
+    let ladder: CompressionLadder = CompressionLadder { steps: move steps }
+    // Guard: if a branchy recipe prevented walking back through `item`, fall back to singleton.
+    let final_lad: CompressionLadder = if ladder.position_of(item) >= 0i32 {
+        ladder
+    } else {
+        CompressionLadder.singleton(item)
+    }
+    cm.add_ladder(final_lad)
+    (final_lad, true)
+}

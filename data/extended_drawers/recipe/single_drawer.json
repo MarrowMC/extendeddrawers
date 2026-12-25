@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:chest",
+    "L": "#minecraft:logs",
+    "P": "#minecraft:planks"
+  },
+  "pattern": [
+    "LPL",
+    "PCP",
+    "LPL"
+  ],
+  "result": {
+    "id": "extended_drawers:single_drawer"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "extended_drawers:t2_upgrade",
+    "M": "minecraft:diamond_block",
+    "S": "minecraft:blaze_rod"
+  },
+  "pattern": [
+    "SSS",
+    "BMB",
+    "SSS"
+  ],
+  "result": {
+    "id": "extended_drawers:t3_upgrade"
+  }
+}

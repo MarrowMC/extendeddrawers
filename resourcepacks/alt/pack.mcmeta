@@ -1,0 +1,11 @@
+{
+  "pack": {
+    "min_format": 104,
+    "max_format": 104,
+    "description": "Alternative textures provided by LordDeatHunter"
+  },
+  "marrow": {
+    "title": "ED: Alternative Textures",
+    "activation": "optional"
+  }
+}

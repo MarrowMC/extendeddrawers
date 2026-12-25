@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "C": "minecraft:cobblestone",
+    "S": "minecraft:stick"
+  },
+  "pattern": [
+    "SCS",
+    "C C",
+    "SCS"
+  ],
+  "result": {
+    "id": "extended_drawers:upgrade_frame"
+  }
+}

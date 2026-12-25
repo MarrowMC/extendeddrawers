@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "key": {
+    "B": "extended_drawers:upgrade_frame",
+    "M": "minecraft:barrel",
+    "S": "minecraft:stick"
+  },
+  "pattern": [
+    "SSS",
+    "BMB",
+    "SSS"
+  ],
+  "result": {
+    "id": "extended_drawers:t1_upgrade"
+  }
+}
