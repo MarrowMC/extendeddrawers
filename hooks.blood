@@ -18,6 +18,7 @@ priv const HK_FLAG_ITEM_META: u32 = 1u32 << 4u32
 priv const HK_MAX_C2S_PER_TICK: u32 = 32u32
 priv const HK_PENDING_INV_TICKS: u64 = 4u64
 priv const HK_MAX_DROP_CHUNKS: u32 = 1024u32
+priv const HK_FLUSH_DROP_CHUNKS_PER_TICK: u32 = 256u32
 
 @budget(max_heap_allocs: 0)
 priv fn hk_ev_item_meta(ev: marrow.EventContext) -> u32 {
@@ -81,6 +82,8 @@ pub struct EdLiveState {
     pub local_c2s: Vec<(u32, EdC2sPacket)>
     /// Pending `set_player_slot` echo guards.
     priv pending_inv: Vec<PendingSlot>
+    /// Deferred world item drops persisted across saves and retried on `on_server_tick`.
+    pub pending_drops: Vec<EdPendingDrop>
     /// Per-player double-click insertion history.
     priv last_clicks: Vec<LastInsertClick>
     /// Per-player C2S rate limiters.
@@ -124,6 +127,7 @@ pub fn EdLiveState.new_boxed() -> std.Box<EdLiveState> {
         ui: move ui,
         local_c2s: Vec.new<(u32, EdC2sPacket)>(),
         pending_inv: Vec.new<PendingSlot>(),
+        pending_drops: Vec.new<EdPendingDrop>(),
         last_clicks: Vec.new<LastInsertClick>(),
         rates: Vec.new<RateEntry>(),
         net_ch: marrow.channel_hash(ED_NET_CHANNEL_NAME),
@@ -309,11 +313,22 @@ priv fn hk_read_player_slot(st: EdLiveState, pid: u32, slot: u8, now: u64) -> Ed
     live
 }
 
+priv fn hk_slot_is_opaque(pid: u32, slot: u8) -> bool needs { marrow.WorldRead } {
+    if pid == 0u32 { return false }
+    let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot.to_u16())
+    !marrow.stack_handle_is_empty(sh) && (sh.aux_val & 0xFFFF_FFFFu64).to_u32() == ED_META_INVALID
+}
+
 priv fn hk_write_player_slot(mut st: EdLiveState, pid: u32, slot: u8, s: EdStack, now: u64) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !s.is_empty() && s.key.meta_id == ED_META_INVALID { return false }
     let prev_sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot.to_u16())
+    // Never overwrite an opaque META_ID_INVALID stack (it cannot be read or restored losslessly).
+    if !marrow.stack_handle_is_empty(prev_sh) && (prev_sh.aux_val & 0xFFFF_FFFFu64).to_u32() == ED_META_INVALID {
+        return false
+    }
     let prev: EdStack = hk_handle_to_stack(st, prev_sh, pid, slot.to_u16())
     let ws: EdStack = if !s.is_empty() && s.key.meta_id != 0u32 {
-        let live_m: u32 = st.meta.ensure_live_for_host(s.key.meta_id)
+        let .Some(live_m) = st.meta.try_ensure_live_for_host(s.key.meta_id) else { return false }
         EdStack.new(s.key.item_hash, live_m, s.max_stack, s.count)
     } else {
         s
@@ -337,27 +352,104 @@ priv fn hk_write_player_slot(mut st: EdLiveState, pid: u32, slot: u8, s: EdStack
     ok
 }
 
-priv fn hk_drop_stack(mut st: EdLiveState, pos: BlockCoord, s: EdStack) needs { marrow.WorldWrite } {
-    if s.is_empty() { return }
-    let live_m: u32 = if s.key.meta_id != 0u32 { st.meta.ensure_live_for_host(s.key.meta_id) } else { 0u32 }
+priv fn hk_queue_pending_drop(mut st: EdLiveState, pos: BlockCoord, s: EdStack) {
+    if s.is_empty() || s.key.meta_id == ED_META_INVALID { return }
+    let i: u64 = 0u64
+    while i < st.pending_drops.len() {
+        let pd: EdPendingDrop = st.pending_drops[i]
+        if pd.pos == pos && pd.stack.key == s.key && pd.stack.count <= ED_I64_MAX - s.count {
+            st.pending_drops[i].stack.count = pd.stack.count + s.count
+            st.world.revision += 1u64
+            return
+        }
+        i += 1u64
+    }
+    if st.pending_drops.len() < ED_SAVE_MAX_NODES.to_u64() {
+        st.pending_drops.push(EdPendingDrop { pos, stack: s })
+        st.world.revision += 1u64
+    }
+}
+
+/// Attempts to emit up to `max_chunks` lossless `WorldWrite.drop_item_ex` stacks (each `<= max_stack`).
+/// Returns `(remaining_count, chunks_emitted)`.
+priv fn hk_try_drop_chunks(mut st: EdLiveState, pos: BlockCoord, s: EdStack, max_chunks: u32) -> (i64, u32) needs { marrow.WorldWrite } {
+    if s.is_empty() { return (0i64, 0u32) }
+    if max_chunks == 0u32 { return (s.count, 0u32) }
+    let .Some(live_m) = st.meta.try_ensure_live_for_host(s.key.meta_id) else {
+        return (s.count, 0u32)
+    }
     let wp: marrow.Vec3d = marrow.Vec3d {
         x: pos.x.to_f64() + 0.5f64,
         y: pos.y.to_f64() + 0.5f64,
         z: pos.z.to_f64() + 0.5f64,
     }
-    let ms: i64 = if s.max_stack == 0u16 { 64i64 } else { s.max_stack.to_i64() }
+    let vel: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let ms_u16: u16 = if s.max_stack == 0u16 { 64u16 } else if s.max_stack > 255u16 { 255u16 } else { s.max_stack }
+    let ms: i64 = ms_u16.to_i64()
     let rem: i64 = s.count
     let chunks: u32 = 0u32
-    while rem > 0i64 && chunks < HK_MAX_DROP_CHUNKS {
+    while rem > 0i64 && chunks < max_chunks {
         let take: i64 = if rem > ms { ms } else { rem }
-        let _ = marrow.WorldWrite.drop_item(pos.dim, wp, ed_make_drop_stack(s.key.item_hash, live_m, take))
+        let sh: marrow.StackHandle = marrow.StackHandle {
+            key: resource.key_from_bits(s.key.item_hash),
+            amount: take,
+            aux_val: live_m.to_u64(),
+        }
+        if !marrow.WorldWrite.drop_item_ex(pos.dim, wp, vel, sh, -1i32) {
+            break
+        }
         rem -= take
         chunks += 1u32
     }
+    (rem, chunks)
 }
 
-priv fn hk_give_or_drop(mut st: EdLiveState, pid: u32, drop_pos: BlockCoord, s: EdStack, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+priv fn hk_drop_stack(mut st: EdLiveState, pos: BlockCoord, s: EdStack) needs { marrow.WorldWrite } {
     if s.is_empty() { return }
+    let (rem, _em): (i64, u32) = hk_try_drop_chunks(mut st, pos, s, HK_MAX_DROP_CHUNKS)
+    if rem > 0i64 {
+        hk_queue_pending_drop(mut st, pos, EdStack.of_key(s.key, s.max_stack, rem))
+    }
+}
+
+priv fn hk_flush_pending_drops(mut st: EdLiveState) needs { marrow.WorldWrite, marrow.Save } {
+    if st.pending_drops.is_empty() { return }
+    let q: Vec<EdPendingDrop> = std.mem.take<Vec<EdPendingDrop>>(mut st.pending_drops)
+    let keep: Vec<EdPendingDrop> = Vec.new<EdPendingDrop>()
+    let budget: u32 = HK_FLUSH_DROP_CHUNKS_PER_TICK
+    let any_emitted: bool = false
+    let i: u64 = 0u64
+    while i < q.len() {
+        let pd: EdPendingDrop = q[i]
+        if budget > 0u32 {
+            let (rem, em): (i64, u32) = hk_try_drop_chunks(mut st, pd.pos, pd.stack, budget)
+            if em > 0u32 {
+                any_emitted = true
+                budget -= em
+            }
+            if rem > 0i64 {
+                keep.push(EdPendingDrop { pos: pd.pos, stack: EdStack.of_key(pd.stack.key, pd.stack.max_stack, rem) })
+                if em == 0u32 && pd.stack.key.meta_id == 0u32 {
+                    // Plain drop failed (ring full or drop fault); stop hammering this tick.
+                    budget = 0u32
+                }
+            }
+        } else {
+            keep.push(pd)
+        }
+        i += 1u64
+    }
+    st.pending_drops = move keep
+    if any_emitted {
+        st.world.revision += 1u64
+        marrow.Save.mark_dirty()
+    }
+}
+
+/// Tries to deliver `s` to `pid`'s inventory (`0..35`) and then via `drop_item_ex` at `drop_pos`.
+/// Does not enqueue leftovers; returns the undelivered count so callers can commit only what landed.
+priv fn hk_try_give_or_drop(mut st: EdLiveState, pid: u32, drop_pos: BlockCoord, s: EdStack, now: u64) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.is_empty() { return 0i64 }
     let rem: i64 = s.count
     let ms: i64 = if s.max_stack == 0u16 { 64i64 } else { s.max_stack.to_i64() }
     if pid != 0u32 {
@@ -375,22 +467,34 @@ priv fn hk_give_or_drop(mut st: EdLiveState, pid: u32, drop_pos: BlockCoord, s: 
             }
             i += 1u8
         }
-        // Pass 2: fill empty slots (0..35).
+        // Pass 2: fill truly empty slots (0..35), skipping opaque META_ID_INVALID stacks.
         let j: u8 = 0u8
         while j < 36u8 && rem > 0i64 {
-            let cur: EdStack = hk_read_player_slot(st, pid, j, now)
-            if cur.is_empty() {
-                let add: i64 = if rem < ms { rem } else { ms }
-                let ns: EdStack = EdStack.of_key(s.key, s.max_stack, add)
-                if hk_write_player_slot(mut st, pid, j, ns, now) {
-                    rem -= add
+            if !hk_slot_is_opaque(pid, j) {
+                let cur: EdStack = hk_read_player_slot(st, pid, j, now)
+                if cur.is_empty() {
+                    let add: i64 = if rem < ms { rem } else { ms }
+                    let ns: EdStack = EdStack.of_key(s.key, s.max_stack, add)
+                    if hk_write_player_slot(mut st, pid, j, ns, now) {
+                        rem -= add
+                    }
                 }
             }
             j += 1u8
         }
     }
     if rem > 0i64 {
-        hk_drop_stack(mut st, drop_pos, EdStack.of_key(s.key, s.max_stack, rem))
+        let (left, _em): (i64, u32) = hk_try_drop_chunks(mut st, drop_pos, EdStack.of_key(s.key, s.max_stack, rem), HK_MAX_DROP_CHUNKS)
+        return left
+    }
+    0i64
+}
+
+priv fn hk_give_or_drop(mut st: EdLiveState, pid: u32, drop_pos: BlockCoord, s: EdStack, now: u64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if s.is_empty() { return }
+    let rem: i64 = hk_try_give_or_drop(mut st, pid, drop_pos, s, now)
+    if rem > 0i64 {
+        hk_queue_pending_drop(mut st, drop_pos, EdStack.of_key(s.key, s.max_stack, rem))
     }
 }
 
@@ -791,7 +895,7 @@ priv fn hk_handle_c2s(mut st: EdLiveState, sender: u32, pkt: EdC2sPacket, now: u
             } else {
                 let mid: u32 = st.meta.intern_limiter(limit)
                 if mid == 0u32 { return }
-                st.meta.ensure_live_for_host(mid)
+                mid
             }
             let ns: EdStack = EdStack.new(cur.key.item_hash, new_mid, cur.max_stack, cur.count)
             if hk_write_player_slot(mut st, sender, slot, ns, now) {
@@ -814,7 +918,7 @@ priv fn hk_collect_ext_one(mid: u32, ms: EdMetaStore, mut seen: Set<u32>, mut ou
     }
 }
 
-priv fn hk_collect_ext_metas(w: EdWorld, ms: EdMetaStore) -> Vec<(u32, Vec<u8>)> needs { marrow.WorldRead } {
+priv fn hk_collect_ext_metas(w: EdWorld, ms: EdMetaStore, pending_drops: [EdPendingDrop]) -> Vec<(u32, Vec<u8>)> needs { marrow.WorldRead } {
     let seen: Set<u32> = Set.new<u32>()
     let out: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
     let di: u64 = 0u64
@@ -839,6 +943,11 @@ priv fn hk_collect_ext_metas(w: EdWorld, ms: EdMetaStore) -> Vec<(u32, Vec<u8>)>
     while si < w.shadows.len() {
         hk_collect_ext_one(w.shadows[si].item.meta_id, ms, mut seen, mut out)
         si += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pending_drops.len() {
+        hk_collect_ext_one(pending_drops[pi].stack.key.meta_id, ms, mut seen, mut out)
+        pi += 1u64
     }
     out
 }
@@ -929,6 +1038,30 @@ pub fn on_player_leave() needs { marrow.Core } {
             i += 1u64
         }
     }
+    let pi: u64 = 0u64
+    while pi < sl[0u64].pending_inv.len() {
+        if sl[0u64].pending_inv[pi].player_id == pid {
+            let last: u64 = sl[0u64].pending_inv.len() - 1u64
+            if pi != last { sl[0u64].pending_inv[pi] = sl[0u64].pending_inv[last] }
+            let _ = try { sl[0u64].pending_inv.pop()? } catch {
+                NotFound { .. } => PendingSlot { player_id: 0u32, slot: 0u8, prev_stack: EdStack.empty(), stack: EdStack.empty(), expire_tick: 0u64 },
+            }
+        } else {
+            pi += 1u64
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < sl[0u64].rates.len() {
+        if sl[0u64].rates[ri].player_id == pid {
+            let last: u64 = sl[0u64].rates.len() - 1u64
+            if ri != last { sl[0u64].rates[ri] = sl[0u64].rates[last] }
+            let _ = try { sl[0u64].rates.pop()? } catch {
+                NotFound { .. } => RateEntry { player_id: 0u32, tick: 0u64, count: 0u32 },
+            }
+        } else {
+            ri += 1u64
+        }
+    }
 }
 
 /// Server tick: reloads datapack overrides on revision bump, resolves pending compacting
@@ -954,6 +1087,10 @@ priv fn hk_on_server_tick(mut st: EdLiveState) needs { marrow.Core, marrow.World
         st.render.invalidate_icons()
         st.comparators_dirty = true
         st.runtime_overrides_dirty = true
+    }
+
+    if !st.pending_drops.is_empty() {
+        hk_flush_pending_drops(mut st)
     }
 
     if st.runtime_overrides_dirty {
@@ -1242,36 +1379,91 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
     hk_on_block_break(mut sl[0u64])
 }
 
+priv fn hk_hydrate_drawer_metas(mut ms: EdMetaStore, d: DrawerNode) needs { marrow.WorldRead } {
+    if d.is_compacting() {
+        ms.hydrate_from_host(d.comp.base_item.meta_id)
+        ms.hydrate_from_host(d.comp.settings.upgrade_meta)
+        ms.hydrate_from_host(d.comp.settings.limiter_meta)
+    } else {
+        let s: u64 = 0u64
+        while s < d.std_slot_count().to_u64() {
+            ms.hydrate_from_host(d.slots[s].item.meta_id)
+            ms.hydrate_from_host(d.slots[s].settings.upgrade_meta)
+            ms.hydrate_from_host(d.slots[s].settings.limiter_meta)
+            s += 1u64
+        }
+    }
+}
+
 priv fn hk_on_block_break(mut st: EdLiveState) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     let pos: BlockCoord = BlockCoord.new(ev.dim, ev.x, ev.y, ev.z)
-    if st.suppressing_place is .Some(sp) {
-        if sp == pos { st.suppressing_place = .None }
-    }
     let creative: bool = (ev.flags & HK_FLAG_CREATIVE) != 0u32
     let committed: bool = (ev.flags & HK_FLAG_COMMITTED) != 0u32
     let mode: CachingMode = st.cfg.caching_mode
 
-    if st.world.find_drawer(pos).is_some() {
-        portbus_unregister_one(mut st.ports, pos)
-        let .Some(d_orig) = st.world.remove_drawer(pos, mode) else { return }
-        let d: DrawerNode = d_orig
-        marrow.Core.suppress_vanilla_drops()
+    if st.world.find_drawer(pos) is .Some(di) {
+        let d: DrawerNode = st.world.drawers[di]
+        let bh: u64 = st.ids.block_hash(d.kind)
+        // Hydrate any stored external meta_ids before embedding into the dropped drawer item.
+        hk_hydrate_drawer_metas(mut st.meta, d)
+
         if !committed {
-            // Hydrate any stored external meta_ids before embedding into the dropped drawer item.
-            if d.is_compacting() {
-                st.meta.hydrate_from_host(d.comp.base_item.meta_id)
-                st.meta.hydrate_from_host(d.comp.settings.upgrade_meta)
-                st.meta.hydrate_from_host(d.comp.settings.limiter_meta)
-            } else {
-                let s: u64 = 0u64
-                while s < d.std_slot_count().to_u64() {
-                    st.meta.hydrate_from_host(d.slots[s].item.meta_id)
-                    st.meta.hydrate_from_host(d.slots[s].settings.upgrade_meta)
-                    st.meta.hydrate_from_host(d.slots[s].settings.limiter_meta)
-                    s += 1u64
+            // Emit drops BEFORE removing the drawer, unregistering PortBus, or suppressing vanilla
+            // drops so a full command ring or failed component_intern cancels the break cleanly.
+            let plan: Vec<EdStack> = Vec.new<EdStack>()
+            if st.cfg.drawers_drop_contents_on_break {
+                let drops: Vec<EdStack> = d.drain_contents_for_drop()
+                let i: u64 = 0u64
+                while i < drops.len() {
+                    if !drops[i].is_empty() { plan.push(drops[i]) }
+                    i += 1u64
                 }
             }
+            let has_state: bool = !d.is_empty_state()
+            let want_self: bool = !creative || (st.cfg.drop_drawers_in_creative && has_state)
+            if want_self {
+                let mid: u32 = if has_state { st.meta.intern_drawer(d) } else { 0u32 }
+                if has_state && mid == 0u32 {
+                    marrow.Core.cancel_event()
+                    return
+                }
+                if has_state && !plan.is_empty() {
+                    // Pre-check self-drop metadata mirroring before spilling any content stack.
+                    if st.meta.try_ensure_live_for_host(mid).is_none() {
+                        marrow.Core.cancel_event()
+                        return
+                    }
+                }
+                plan.push(EdStack.new(bh, mid, 64u16, 1i64))
+            }
+
+            let any_emitted: bool = false
+            let stalled: bool = false
+            let pi: u64 = 0u64
+            while pi < plan.len() {
+                let item: EdStack = plan[pi]
+                if stalled {
+                    hk_queue_pending_drop(mut st, pos, item)
+                } else {
+                    let (rem, em): (i64, u32) = hk_try_drop_chunks(mut st, pos, item, HK_MAX_DROP_CHUNKS)
+                    if em > 0u32 { any_emitted = true }
+                    if rem > 0i64 {
+                        if !any_emitted {
+                            // Nothing left the drawer yet: cancel the break and keep state intact.
+                            marrow.Core.cancel_event()
+                            return
+                        }
+                        hk_queue_pending_drop(mut st, pos, EdStack.of_key(item.key, item.max_stack, rem))
+                        stalled = true
+                    }
+                }
+                pi += 1u64
+            }
+        } else {
+            // Non-cancellable removal (/setblock air, explosion): never void stored items, upgrades,
+            // or limiters. Queue any rejected drops in pending_drops for retry and save persistence.
+            // Empty drawers omit the self-drop on passive removal to match vanilla /setblock air.
             if st.cfg.drawers_drop_contents_on_break {
                 let drops: Vec<EdStack> = d.drain_contents_for_drop()
                 let i: u64 = 0u64
@@ -1279,23 +1471,47 @@ priv fn hk_on_block_break(mut st: EdLiveState) needs { marrow.Core, marrow.World
                     hk_drop_stack(mut st, pos, drops[i])
                     i += 1u64
                 }
-            }
-            let has_state: bool = !d.is_empty_state()
-            if !creative || (st.cfg.drop_drawers_in_creative && has_state) {
-                let mid: u32 = if has_state { st.meta.intern_drawer(d) } else { 0u32 }
-                let bh: u64 = st.ids.block_hash(d.kind)
-                hk_drop_stack(mut st, pos, EdStack.new(bh, mid, 64u16, 1i64))
+                if !d.is_empty_state() {
+                    let mid: u32 = st.meta.intern_drawer(d)
+                    if mid != 0u32 {
+                        hk_drop_stack(mut st, pos, EdStack.new(bh, mid, 64u16, 1i64))
+                    }
+                }
+            } else if !d.is_empty_state() {
+                let mid: u32 = st.meta.intern_drawer(d)
+                if mid != 0u32 {
+                    hk_drop_stack(mut st, pos, EdStack.new(bh, mid, 64u16, 1i64))
+                } else {
+                    let drops: Vec<EdStack> = d.drain_contents_for_drop()
+                    let i: u64 = 0u64
+                    while i < drops.len() {
+                        hk_drop_stack(mut st, pos, drops[i])
+                        i += 1u64
+                    }
+                    hk_drop_stack(mut st, pos, EdStack.new(bh, 0u32, 64u16, 1i64))
+                }
             }
         }
+
+        if st.suppressing_place is .Some(sp) {
+            if sp == pos { st.suppressing_place = .None }
+        }
+        marrow.Core.suppress_vanilla_drops()
+        let _ = st.world.remove_drawer(pos, mode)
+        portbus_unregister_one(mut st.ports, pos)
         let _ = st.world.tick_updates()
         st.comparators_dirty = true
         marrow.Save.mark_dirty()
         return
     }
 
+    if st.suppressing_place is .Some(sp) {
+        if sp == pos { st.suppressing_place = .None }
+    }
     if st.world.has_node(pos) {
-        portbus_unregister_one(mut st.ports, pos)
+        // shadow_drawer, access_point, and connector hold no items; vanilla loot tables handle drops.
         let _ = st.world.remove_any(pos, mode)
+        portbus_unregister_one(mut st.ports, pos)
         let _ = st.world.tick_updates()
         st.comparators_dirty = true
         marrow.Save.mark_dirty()
@@ -1347,33 +1563,41 @@ priv fn hk_on_block_attack(mut st: EdLiveState) needs { marrow.Core, marrow.Worl
             let csl: CompactingSlot = d.comp.slots[si]
             if csl.blocked || csl.item.is_blank() { return }
             let want: i64 = if sneaking { csl.max_stack.to_i64() } else { 1i64 }
-            let r: ExtractOutcome = d.comp.extract_slot(si, csl.item, want, false)
-            if r.extracted > 0i64 {
-                st.world.drawers[di] = d
-                if r.real_removed > 0i64 {
-                    st.world.schedule_update(pos, if r.sorting_changed { .Content } else { .Count })
-                    st.world.revision += 1u64
-                    st.comparators_dirty = true
-                    marrow.Save.mark_dirty()
+            let sim_r: ExtractOutcome = d.comp.extract_slot(si, csl.item, want, true)
+            if sim_r.extracted > 0i64 {
+                let rem: i64 = hk_try_give_or_drop(mut st, pid, pos.offset(ev.face), EdStack.of_key(csl.item, csl.max_stack, sim_r.extracted), now)
+                let delivered: i64 = sim_r.extracted - rem
+                if delivered > 0i64 {
+                    let r: ExtractOutcome = d.comp.extract_slot(si, csl.item, delivered, false)
+                    st.world.drawers[di] = d
+                    if r.real_removed > 0i64 {
+                        st.world.schedule_update(pos, if r.sorting_changed { .Content } else { .Count })
+                        st.world.revision += 1u64
+                        st.comparators_dirty = true
+                        marrow.Save.mark_dirty()
+                    }
                 }
-                hk_give_or_drop(mut st, pid, pos.offset(ev.face), EdStack.of_key(csl.item, csl.max_stack, r.extracted), now)
             }
         } else {
             let si: u64 = drawer_slot_at_uv(d.std_slot_count(), u, v)
             let dsl: DrawerSlot = d.slots[si]
             if dsl.item.is_blank() { return }
             let want: i64 = if sneaking { dsl.max_stack.to_i64() } else { 1i64 }
-            let r: ExtractOutcome = d.slots[si].extract(dsl.item, want, false)
-            if r.extracted > 0i64 {
-                if r.sorting_changed { d.sort_slots() }
-                st.world.drawers[di] = d
-                if r.real_removed > 0i64 {
-                    st.world.schedule_update(pos, if r.sorting_changed { .Content } else { .Count })
-                    st.world.revision += 1u64
-                    st.comparators_dirty = true
-                    marrow.Save.mark_dirty()
+            let sim_r: ExtractOutcome = d.slots[si].extract(dsl.item, want, true)
+            if sim_r.extracted > 0i64 {
+                let rem: i64 = hk_try_give_or_drop(mut st, pid, pos.offset(ev.face), EdStack.of_key(dsl.item, dsl.max_stack, sim_r.extracted), now)
+                let delivered: i64 = sim_r.extracted - rem
+                if delivered > 0i64 {
+                    let r: ExtractOutcome = d.slots[si].extract(dsl.item, delivered, false)
+                    if r.sorting_changed { d.sort_slots() }
+                    st.world.drawers[di] = d
+                    if r.real_removed > 0i64 {
+                        st.world.schedule_update(pos, if r.sorting_changed { .Content } else { .Count })
+                        st.world.revision += 1u64
+                        st.comparators_dirty = true
+                        marrow.Save.mark_dirty()
+                    }
                 }
-                hk_give_or_drop(mut st, pid, pos.offset(ev.face), EdStack.of_key(dsl.item, dsl.max_stack, r.extracted), now)
             }
         }
         return
@@ -1391,12 +1615,16 @@ priv fn hk_on_block_attack(mut st: EdLiveState) needs { marrow.Core, marrow.Worl
         }
         if !is_front || sd.item.is_blank() { return }
         let want: i64 = if sneaking { sd.max_stack.to_i64() } else { 1i64 }
-        let r: ExtractOutcome = st.world.shadow_extract(pos, sd.item, want, false)
-        if r.extracted > 0i64 {
-            let _ = st.world.recalculate_shadow(pos)
-            st.comparators_dirty = true
-            if r.real_removed > 0i64 { marrow.Save.mark_dirty() }
-            hk_give_or_drop(mut st, pid, pos.offset(ev.face), EdStack.of_key(sd.item, sd.max_stack, r.extracted), now)
+        let sim_r: ExtractOutcome = st.world.shadow_extract(pos, sd.item, want, true)
+        if sim_r.extracted > 0i64 {
+            let rem: i64 = hk_try_give_or_drop(mut st, pid, pos.offset(ev.face), EdStack.of_key(sd.item, sd.max_stack, sim_r.extracted), now)
+            let delivered: i64 = sim_r.extracted - rem
+            if delivered > 0i64 {
+                let r: ExtractOutcome = st.world.shadow_extract(pos, sd.item, delivered, false)
+                let _ = st.world.recalculate_shadow(pos)
+                st.comparators_dirty = true
+                if r.real_removed > 0i64 { marrow.Save.mark_dirty() }
+            }
         }
     }
 }
@@ -1437,7 +1665,8 @@ priv fn hk_on_block_interact(mut st: EdLiveState) needs { marrow.Core, marrow.Wo
 
     let sel_u32: u32 = marrow.WorldRead.player_selected_slot(pid.to_u64())
     let sel: u8 = if sel_u32 < 36u32 { sel_u32.to_u8() } else { 0u8 }
-    let held: EdStack = if pid != 0u32 { hk_read_player_slot(st, pid, sel, now) } else { EdStack.empty() }
+    let held_opaque: bool = hk_slot_is_opaque(pid, sel)
+    let held: EdStack = if pid != 0u32 && !held_opaque { hk_read_player_slot(st, pid, sel, now) } else { EdStack.empty() }
     if !held.is_empty() && held.key.meta_id != 0u32 {
         st.meta.hydrate_from_host(held.key.meta_id)
     }
@@ -1458,7 +1687,7 @@ priv fn hk_on_block_interact(mut st: EdLiveState) needs { marrow.Core, marrow.Wo
         }
 
         // Empty-hand sneak-RMB: remove limiter first, then upgrade.
-        if sneaking && held.is_empty() {
+        if sneaking && held.is_empty() && !held_opaque {
             let res: ModChangeResult = if d.is_compacting() {
                 let lr: ModChangeResult = d.comp.change_limiter(false, ED_NO_LIMIT, 0u32, st.cfg, st.ids)
                 if lr.ok { lr } else { d.comp.change_upgrade(.None, 0u32, st.cfg, st.ids) }
@@ -1522,7 +1751,7 @@ priv fn hk_on_block_interact(mut st: EdLiveState) needs { marrow.Core, marrow.Wo
     if st.world.find_shadow(pos) is .Some(si) {
         let sd: ShadowDrawerNode = st.world.shadows[si]
         if !is_front_face(sd.facing, sd.attach_face, ev.face) { return }
-        if sneaking && held.is_empty() {
+        if sneaking && held.is_empty() && !held_opaque {
             st.world.shadows[si].item = ItemKey.blank()
             st.world.shadows[si].max_stack = 64u16
             let _ = st.world.recalculate_shadow(pos)
@@ -1564,7 +1793,10 @@ priv fn hk_on_block_interact(mut st: EdLiveState) needs { marrow.Core, marrow.Wo
             let left: EdStack = EdStack.of_key(held.key, held.max_stack, held.count - sim_r.accepted)
             if hk_write_player_slot(mut st, pid, sel, left, now) {
                 let offer: EdStack = EdStack.of_key(held.key, held.max_stack, sim_r.accepted)
-                let _ = st.world.shadow_insert(pos, offer, true, false, st.cfg, st.comp, st.items)
+                let real_r: InsertOutcome = st.world.shadow_insert(pos, offer, true, false, st.cfg, st.comp, st.items)
+                if real_r.accepted < sim_r.accepted {
+                    hk_give_or_drop(mut st, pid, pos, EdStack.of_key(held.key, held.max_stack, sim_r.accepted - real_r.accepted), now)
+                }
                 let _ = st.world.recalculate_shadow(pos)
                 st.comparators_dirty = true
                 marrow.Save.mark_dirty()
@@ -1597,7 +1829,10 @@ priv fn hk_on_block_interact(mut st: EdLiveState) needs { marrow.Core, marrow.Wo
             let left: EdStack = EdStack.of_key(held.key, held.max_stack, held.count - sim_r.accepted)
             if hk_write_player_slot(mut st, pid, sel, left, now) {
                 let offer: EdStack = EdStack.of_key(held.key, held.max_stack, sim_r.accepted)
-                let _ = st.world.network_insert(pos, offer, true, false, st.cfg, st.comp, st.items)
+                let real_r: InsertOutcome = st.world.network_insert(pos, offer, true, false, st.cfg, st.comp, st.items)
+                if real_r.accepted < sim_r.accepted {
+                    hk_give_or_drop(mut st, pid, pos, EdStack.of_key(held.key, held.max_stack, sim_r.accepted - real_r.accepted), now)
+                }
                 st.comparators_dirty = true
                 marrow.Save.mark_dirty()
             }
@@ -1738,7 +1973,8 @@ priv fn hk_on_craft_eval(mut st: EdLiveState) needs { marrow.Core, marrow.WorldR
         let sh: marrow.StackHandle = ci.slots[i]
         if !marrow.stack_handle_is_empty(sh) {
             let mid: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
-            if mid != 0u32 && mid != ED_META_INVALID {
+            if mid == ED_META_INVALID { return }
+            if mid != 0u32 {
                 st.meta.hydrate_from_host(mid)
             }
             grid[i] = EdStack.new(sh.key.bits, mid, 64u16, sh.amount)
@@ -1893,6 +2129,7 @@ priv fn hk_on_world_load(mut st: EdLiveState) needs { marrow.Core, marrow.WorldR
     st.ui.reset()
     st.local_c2s.clear()
     st.pending_inv.clear()
+    st.pending_drops.clear()
     st.last_clicks.clear()
     st.rates.clear()
     st.suppressing_place = .None
@@ -1923,17 +2160,24 @@ priv fn hk_on_world_load(mut st: EdLiveState) needs { marrow.Core, marrow.WorldR
         st.meta = EdMetaStore.new()
         return
     }
-    match decode_world_save(buf.view_of(), st.cfg.caching_mode) {
-        .Some((w, ms, ext)) => {
+    match decode_world_save_with_drops(buf.view_of(), st.cfg.caching_mode) {
+        .Some((w, ms, ext, drops)) => {
             let nw: EdWorld = move w
             let nms: EdMetaStore = move ms
+            let ndrops: Vec<EdPendingDrop> = move drops
             let _ = nms.mirror_all_to_host()
             if !ext.is_empty() {
                 let remap: Map<u32, u32> = nms.restore_embedded(ext)
                 remap_world_meta_ids(mut nw, remap)
+                let pi: u64 = 0u64
+                while pi < ndrops.len() {
+                    ndrops[pi].stack.key.meta_id = remap_mid(ndrops[pi].stack.key.meta_id, remap)
+                    pi += 1u64
+                }
             }
             st.world = move nw
             st.meta = move nms
+            st.pending_drops = move ndrops
             hk_resolve_pending_compacting(mut st)
             let _ = st.world.tick_updates()
             portbus_register_all(mut st.ports, st.world)
@@ -1956,10 +2200,12 @@ pub fn on_world_save() needs { marrow.Core, marrow.WorldRead, marrow.Save } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<EdLiveState>>(move lease)
     let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
-    let ext: Vec<(u32, Vec<u8>)> = hk_collect_ext_metas(sl[0u64].world, sl[0u64].meta)
-    let blob: Vec<u8> = encode_world_save(sl[0u64].world, sl[0u64].meta, ext)
+    let ext: Vec<(u32, Vec<u8>)> = hk_collect_ext_metas(sl[0u64].world, sl[0u64].meta, sl[0u64].pending_drops.view_of())
+    let blob: Vec<u8> = encode_world_save_with_drops(sl[0u64].world, sl[0u64].meta, ext, sl[0u64].pending_drops.view_of())
     if marrow.Save.save_blob(ED_SAVE_BLOB_KEY, blob.view_of()) {
         sl[0u64].saved_revision = sl[0u64].world.revision
+    } else {
+        marrow.Save.mark_dirty()
     }
 }
 

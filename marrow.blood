@@ -3,7 +3,7 @@
 Mod {
     id: "extendeddrawers"
     name: "Extended Drawers (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     description: "Simple, scalable drawer storage: single, double, quad, compacting, and shadow drawers, access points, connectors, upgrades, capacity limiters, and locks. Unofficial Marrow port of Extended Drawers 5.3.0."
     license: "Apache-2.0"
     authors: ["MarrowMC", "MattiDragon (upstream)"]
@@ -28,6 +28,7 @@ Mod {
     mc: ["26.4.1"]
     namespaces: ["extended_drawers"]
     has_config_screen: true
+    include_c_tags: true
     caps: [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net, .Save]
     hooks: [
         .Init,

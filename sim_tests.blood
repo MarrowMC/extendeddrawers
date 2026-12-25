@@ -392,7 +392,7 @@ test "ed_simhost_break_modes_c2s_security_tooltip_and_config" {
     }
     marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 5i32, 64i32, 0i32, 0u8, 4u32, s1, 0u64, 0u32))
     provide { marrow.SimHost(sim) } { on_block_break() }
-    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { s => s.dropped_items.len() } == 1u64
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { s => s.ei.drops.len() } == 1u64
 
     // drawersDropContentsOnBreak=true: 100 diamonds -> 64 + 36 + 1 empty drawer (3 drops, zero dupe!).
     marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 6i32, 64i32, 0i32, content.FACE_SOUTH, 16u32, s1, s1, drawer_mid))
@@ -409,8 +409,8 @@ test "ed_simhost_break_modes_c2s_security_tooltip_and_config" {
     marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 6i32, 64i32, 0i32, 0u8, 0u32, s1, 0u64, 0u32))
     provide { marrow.SimHost(sim) } { on_block_break() }
     let (dn_after, last_key_bits): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim) { s =>
-        let n: u64 = s.dropped_items.len()
-        (n, if n > 0u64 { s.dropped_items[n - 1u64].stack.key.bits } else { 0u64 })
+        let n: u64 = s.ei.drops.len()
+        (n, if n > 0u64 { s.ei.drops[n - 1u64].stack.key.bits } else { 0u64 })
     }
     assert dn_after == 4u64 && last_key_bits == s1 // plain empty drawer (meta_id == 0)!
 
@@ -677,4 +677,223 @@ test "ed_simhost_creative_mining_and_recursion_overrides" {
         }
     }
     assert nest_rst == 0u8
+}
+
+test "ed_simhost_conservation_faults_and_pending_drops" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let s1: u64 = ids.block_hash(.SingleDrawer)
+    let s2: u64 = ids.block_hash(.DoubleDrawer)
+    let s4: u64 = ids.block_hash(.QuadDrawer)
+    let sc: u64 = ids.block_hash(.CompactingDrawer)
+    let kinds: [u64; 4] = [s1, s2, s4, sc]
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+    }
+
+    // 1. All 4 storage drawers: cancellable break under SIM_FAULT_DROP_ITEM cancels cleanly with
+    //    no vanilla-drop suppression, no lost drawer, and no pending drop; succeeds once cleared.
+    let ki: u64 = 0u64
+    while ki < 4u64 {
+        let bh: u64 = kinds[ki]
+        let x: i32 = ki.to_i32()
+        marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, x, 64i32, 0i32, content.FACE_SOUTH, 0u32, bh, bh, 0u32))
+        provide { marrow.SimHost(sim) } { on_block_place() }
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+            s.event_cancelled = false
+            s.vanilla_drops_suppressed = false
+        }
+        marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_DROP_ITEM))
+        marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, x, 64i32, 0i32, 0u8, 0u32, bh, 0u64, 0u32))
+        provide { marrow.SimHost(sim) } { on_block_break() }
+        marrow.sim_clear_faults(sim)
+
+        let (canc, supp, dlen): (bool, bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool, u64)>(sim) { s =>
+            (s.event_cancelled, s.vanilla_drops_suppressed, s.ei.drops.len())
+        }
+        assert canc && !supp && dlen == ki
+        provide { marrow.SimHost(sim) } {
+            let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+            let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+            assert sl[0u64].world.find_drawer(BlockCoord.new(0i32, x, 64i32, 0i32)).is_some()
+            assert sl[0u64].pending_drops.is_empty()
+            marrow.state_release<std.Box<EdLiveState>>(move lease)
+        }
+
+        // Retry with faults cleared -> drops exact 1x self-block with full 64-bit hash.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+            s.event_cancelled = false
+            s.vanilla_drops_suppressed = false
+        }
+        provide { marrow.SimHost(sim) } { on_block_break() }
+        let (canc2, supp2, dlen2, last_h): (bool, bool, u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool, u64, u64)>(sim) { s =>
+            let n: u64 = s.ei.drops.len()
+            (s.event_cancelled, s.vanilla_drops_suppressed, n, if n > 0u64 { s.ei.drops[n - 1u64].stack.key.bits } else { 0u64 })
+        }
+        assert !canc2 && supp2 && dlen2 == ki + 1u64 && last_h == bh
+        ki += 1u64
+    }
+
+    // 2. Filled drawer cancellable break under SIM_FAULT_COMPONENT_INTERN cancels and keeps 100 diamonds.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 10i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_place()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 10i32, 64i32, 0i32)) ?? 0u64
+        sl[0u64].world.drawers[di].slots[0u64].item = ItemKey.new(dia, 0u32)
+        sl[0u64].world.drawers[di].slots[0u64].amount = 100i64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim) { mut s =>
+        s.event_cancelled = false
+        s.vanilla_drops_suppressed = false
+    }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_COMPONENT_INTERN))
+    marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 10i32, 64i32, 0i32, 0u8, 0u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    marrow.sim_clear_faults(sim)
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled && !s.vanilla_drops_suppressed && s.ei.drops.len() == 4u64 }
+
+    // 3. Committed break (EV_FLAG_COMMITTED = 8) of that filled drawer under SIM_FAULT_DROP_ITEM
+    //    queues the stateful drawer into pending_drops, survives EDW1 v2 save/load, and drains on tick.
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_DROP_ITEM))
+    marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 10i32, 64i32, 0i32, 0u8, 8u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_break()
+        on_world_save()
+        reset_live_state()
+        on_init()
+        on_world_load()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].world.find_drawer(BlockCoord.new(0i32, 10i32, 64i32, 0i32)).is_none()
+        assert sl[0u64].pending_drops.len() == 1u64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_clear_faults(sim)
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    let (n3, h3, m3): (u64, u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(sim) { s =>
+        let n: u64 = s.ei.drops.len()
+        (n, s.ei.drops[n - 1u64].stack.key.bits, s.ei.drops[n - 1u64].stack.aux_val)
+    }
+    assert n3 == 5u64 && h3 == s1 && m3 != 0u64
+
+    // 4. drawersDropContentsOnBreak=true partial drop fault (64 succeeds, 36 + empty drawer fail)
+    //    queues remainder in pending_drops and drains exact total on next server tick.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 11i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_place()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        sl[0u64].cfg.drawers_drop_contents_on_break = true
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 11i32, 64i32, 0i32)) ?? 0u64
+        sl[0u64].world.drawers[di].slots[0u64].item = ItemKey.new(dia, 0u32)
+        sl[0u64].world.drawers[di].slots[0u64].amount = 100i64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_after(marrow.SIM_FAULT_DROP_ITEM, 1u16, marrow.SIM_FAULT_COUNT_ALL))
+    marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 11i32, 64i32, 0i32, 0u8, 0u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { s => s.ei.drops.len() } == 6u64
+    marrow.sim_clear_faults(sim)
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    let (n4, dia_sum, got_empty_s1): (u64, i64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, i64, bool)>(sim) { s =>
+        let n: u64 = s.ei.drops.len()
+        let ds: i64 = 0i64
+        let es: bool = false
+        let i: u64 = 5u64
+        while i < n {
+            let st0: marrow.StackHandle = s.ei.drops[i].stack
+            if st0.key.bits == dia { ds += st0.amount }
+            if st0.key.bits == s1 && st0.aux_val == 0u64 && st0.amount == 1i64 { es = true }
+            i += 1u64
+        }
+        (n, ds, es)
+    }
+    assert n4 == 8u64 && dia_sum == 100i64 && got_empty_s1
+
+    // 5. Committed break of an empty drawer emits 0 drops and 0 pending_drops.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 12i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, st_ev(21u16, 1u32, 12i32, 64i32, 0i32, 0u8, 8u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_break() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim) { s => s.ei.drops.len() } == 8u64
+
+    // 6. Insert under SIM_FAULT_SET_PLAYER_SLOT does not dupe; extract under SET_PLAYER_SLOT|DROP_ITEM
+    //    keeps all items in the drawer; opaque META_ID_INVALID in slot 0 is never overwritten.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 13i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+    provide { marrow.SimHost(sim) } {
+        on_block_place()
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(dia), amount: 10i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_SET_PLAYER_SLOT))
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 13i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, dia, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 10i64
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 13i32, 64i32, 0i32)) ?? 0u64
+        assert sl[0u64].world.drawers[di].slots[0u64].is_blank()
+        sl[0u64].world.drawers[di].slots[0u64].item = ItemKey.new(dia, 0u32)
+        sl[0u64].world.drawers[di].slots[0u64].amount = 5i64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_set_faults(sim, marrow.SimFaultConfig.fail_always(marrow.SIM_FAULT_SET_PLAYER_SLOT | marrow.SIM_FAULT_DROP_ITEM))
+    marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 13i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 13i32, 64i32, 0i32)) ?? 0u64
+        assert sl[0u64].world.drawers[di].slots[0u64].amount == 5i64
+        assert sl[0u64].pending_drops.is_empty()
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    marrow.sim_clear_faults(sim)
+
+    // Seed an opaque META_ID_INVALID stack in slot 0 and extract 1 diamond -> lands in slot 1, slot 0 untouched.
+    let opaque_h: u64 = content.id_hash_full("minecraft:written_book")
+    let seeded_opaque: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { mut s =>
+        let pi: u64 = 0u64
+        while pi < s.players.len() {
+            if s.players[pi].id == 1u32 && s.players[pi].inv.len() > 0u64 {
+                s.players[pi].inv[0u64] = marrow.StackHandle { key: resource.key_from_bits(opaque_h), amount: 1i64, aux_val: ED_META_INVALID.to_u64() }
+                return true
+            }
+            pi += 1u64
+        }
+        false
+    }
+    assert seeded_opaque
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        let s0: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        let s1h: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 1u16)
+        assert s0.key.bits == opaque_h && s0.aux_val == ED_META_INVALID.to_u64()
+        assert s1h.key.bits == dia && s1h.amount == 1i64
+    }
+
+    // 7. EDW1 v1 vs v2 round-trip.
+    let w0: EdWorld = EdWorld.new()
+    let ms0: EdMetaStore = EdMetaStore.new()
+    let ext0: Vec<(u32, Vec<u8>)> = Vec.new<(u32, Vec<u8>)>()
+    let v1_blob: Vec<u8> = encode_world_save(w0, ms0, ext0)
+    assert wire.get_u16_le(v1_blob.view_of(), 4u64) == ED_SAVE_VERSION_V1
+    let .Some((_w1, _m1, _e1, d1)) = decode_world_save_with_drops(v1_blob.view_of(), .Simple) else { assert false; return }
+    assert d1.is_empty()
+    let pd: EdPendingDrop = EdPendingDrop { pos: BlockCoord.new(0i32, 1i32, 64i32, 2i32), stack: EdStack.new(dia, 0u32, 64u16, 77i64) }
+    let v2_blob: Vec<u8> = encode_world_save_with_drops(w0, ms0, ext0, [pd])
+    assert wire.get_u16_le(v2_blob.view_of(), 4u64) == ED_SAVE_VERSION
+    let .Some((_w2, _m2, _e2, d2)) = decode_world_save_with_drops(v2_blob.view_of(), .Simple) else { assert false; return }
+    assert d2.len() == 1u64 && d2[0u64] == pd
 }

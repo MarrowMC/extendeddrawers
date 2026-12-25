@@ -390,10 +390,14 @@ pub fn handle_port_io_request(
             return false
         }
         let key: ItemKey = ItemKey.new(req.resource_hash, req.meta_id)
-        let r: ExtractOutcome = ed_port_extract(mut w, pos, req.slot_start, key, req.amount, req.simulate)
-        if !req.simulate && r.extracted > 0i64 && req.meta_id != 0u32 {
-            let _ = meta.mirror_to_host(req.meta_id)
+        if !req.simulate && req.meta_id != 0u32 && is_ed_meta_id(req.meta_id) {
+            let sim_r: ExtractOutcome = ed_port_extract(mut w, pos, req.slot_start, key, req.amount, true)
+            if sim_r.extracted <= 0i64 || !meta.mirror_to_host(req.meta_id) {
+                let _ = marrow.port_io_reply_amount(0i64)
+                return false
+            }
         }
+        let r: ExtractOutcome = ed_port_extract(mut w, pos, req.slot_start, key, req.amount, req.simulate)
         let _ = marrow.port_io_reply_amount(r.extracted)
         return !req.simulate && r.real_removed > 0i64
     }
