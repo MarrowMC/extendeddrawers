@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- Fixed item-conservation failures found by `marrow fuzz` when breaking drawers under full command rings or rejected host drop and metadata-intern calls (verified on Marrow `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`).
+- Declared `include_c_tags: true` in `marrow.blood` so `#c:shulker_boxes` is always bundled for `t4_upgrade` and recursion checks.
+
+### Storage & Conservation
+
+#### Bug fixes
+
+- Switched drawer and refund drops to lossless `WorldWrite.drop_item_ex` (full 64-bit item hash and `meta_id`, no 28-bit folding) and checked every drop and `component_intern` return value.
+- Cancelled cancellable drawer breaks (`single_drawer`, `double_drawer`, `quad_drawer`, `compacting_drawer`) before removing the block, unregistering `PortBus`, or suppressing vanilla drops when `drop_item_ex` or `component_intern` fails.
+- Added a persisted `pending_drops` retry queue (`EDW1` v2 when non-empty; backward-compatible with `EDW1` v1) drained on `on_server_tick` so partial `drawersDropContentsOnBreak` spills, overflow past the per-call chunk limit, and non-cancellable (`EV_FLAG_COMMITTED`) removals of non-empty drawers never void items, upgrades, or limiters.
+- Committed left-click extractions (standard, compacting, and shadow drawers) only for the exact count actually delivered to the player's inventory or dropped, preventing item loss when both `set_player_slot` and `drop_item_ex` fail.
+- Guarded `set_player_slot`, `hk_give_or_drop`, empty-hand sneak-right-click, and `copy_limiter` crafting against opaque `META_ID_INVALID` stacks so they are never overwritten or treated as empty.
+- Mirrored Blood-range `meta_id`s before committing `.PortIo` extractions, refunded any shortfall on `shadow_drawer` and `access_point` inserts, cleared per-player echo guards and rate counters on disconnect, and re-marked saves dirty if `Save.save_blob` fails.
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights

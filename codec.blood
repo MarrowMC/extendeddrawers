@@ -11,8 +11,19 @@ namespace extendeddrawers
 pub const ED_SAVE_BLOB_KEY: u64 = 0x4544_5731_0000_0001u64
 /// Four-byte magic `"EDW1"` (little-endian).
 pub const ED_SAVE_MAGIC: u32 = 0x3157_4445u32
-/// Current `EDW1` save format version.
-pub const ED_SAVE_VERSION: u16 = 1u16
+/// Legacy `EDW1` v1 save format version (no trailing `pending_drops` section).
+pub const ED_SAVE_VERSION_V1: u16 = 1u16
+/// Current `EDW1` save format version (adds trailing `pending_drops` section when non-empty).
+pub const ED_SAVE_VERSION: u16 = 2u16
+
+/// Deferred world item drop persisted and retried when a host drop or intern call is rejected.
+@derive(Copy, Eq)
+pub struct EdPendingDrop {
+    /// Target block coordinate (dropped at block center `+0.5`).
+    pub pos: BlockCoord
+    /// Remaining undropped item stack.
+    pub stack: EdStack
+}
 /// Maximum accepted `EDW1` save blob size (`16 MiB`).
 pub const ED_SAVE_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// Maximum node count per section when decoding `EDW1`.
@@ -561,18 +572,40 @@ pub fn EdMetaStore.sync_intern_for_host(mut ms: EdMetaStore, meta_id: u32) -> u3
     rid
 }
 
-/// Ensures `meta_id` is live on the JVM host before writing/dropping an `ItemStack`.
-pub fn EdMetaStore.ensure_live_for_host(mut ms: EdMetaStore, meta_id: u32) -> u32 needs { marrow.WorldWrite } {
-    if meta_id == 0u32 || meta_id == ED_META_INVALID { return 0u32 }
+/// Ensures `meta_id` is live on the JVM host before writing or dropping an `ItemStack`.
+/// Returns `.None` when `meta_id` is `ED_META_INVALID` or mirroring a Blood-range patch fails
+/// (for example when the command ring is full or `component_intern` is fault-rejected).
+pub fn EdMetaStore.try_ensure_live_for_host(mut ms: EdMetaStore, meta_id: u32) -> Option<u32> needs { marrow.WorldWrite } {
+    if meta_id == 0u32 { return .Some(0u32) }
+    if meta_id == ED_META_INVALID { return .None }
     if meta_id >= component.BLOOD_META_ID_MIN {
-        let _ = ms.mirror_to_host(meta_id)
-        return meta_id
+        if is_ed_meta_id(meta_id) || ms.table.contains(meta_id) {
+            return if ms.mirror_to_host(meta_id) { .Some(meta_id) } else { .None }
+        }
+        return .Some(meta_id)
     }
     let rid: u32 = ms.resolve_id(meta_id)
-    if ms.table.contains(rid) {
-        return ms.sync_intern_for_host(rid)
+    if ms.table.lookup_owned(rid) is .Some((_h, raw)) {
+        let live_id: u32 = marrow.WorldWrite.component_merge(0u32, raw.view_of())
+        if live_id != 0u32 && live_id != ED_META_INVALID {
+            if live_id != rid && !ms.table.contains(live_id) {
+                if !ms.table.insert_with_id(live_id, raw.view_of()) {
+                    ms.aliases.insert(live_id, rid)
+                }
+            }
+            return .Some(live_id)
+        }
+        if rid >= component.BLOOD_META_ID_MIN {
+            return if ms.mirror_to_host(rid) { .Some(rid) } else { .None }
+        }
+        return .Some(meta_id)
     }
-    meta_id
+    .Some(meta_id)
+}
+
+/// Ensures `meta_id` is live on the JVM host, returning `0` if mirroring fails.
+pub fn EdMetaStore.ensure_live_for_host(mut ms: EdMetaStore, meta_id: u32) -> u32 needs { marrow.WorldWrite } {
+    ms.try_ensure_live_for_host(meta_id) ?? 0u32
 }
 
 /// Re-interns embedded `MCP1` entries from a placed drawer item and returns an `old -> new` map.
@@ -657,9 +690,21 @@ pub fn remap_world_meta_ids(mut w: EdWorld, remap: Map<u32, u32>) {
 /// Encodes `w`, `ms` (Blood-range entries), and exported external `MCP1` patches into
 /// a CRC-32-protected `EDW1` blob. Never writes transient UI/screen state.
 pub fn encode_world_save(w: EdWorld, ms: EdMetaStore, ext_metas: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    encode_world_save_with_drops(w, ms, ext_metas, [])
+}
+
+/// Encodes `w`, `ms`, external `MCP1` patches, and any deferred `pending_drops` into a
+/// CRC-32-protected `EDW1` blob (emits v1 when `pending_drops` is empty, v2 otherwise).
+pub fn encode_world_save_with_drops(
+    w: EdWorld,
+    ms: EdMetaStore,
+    ext_metas: Vec<(u32, Vec<u8>)>,
+    pending_drops: [EdPendingDrop],
+) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let ver: u16 = if pending_drops.is_empty() { ED_SAVE_VERSION_V1 } else { ED_SAVE_VERSION }
     b.push_u32_le(ED_SAVE_MAGIC)
-    b.push_u16_le(ED_SAVE_VERSION)
+    b.push_u16_le(ver)
     b.push_u16_le(0u16)
 
     // 1. Drawers (standard + compacting)
@@ -751,13 +796,35 @@ pub fn encode_world_save(w: EdWorld, ms: EdMetaStore, ext_metas: Vec<(u32, Vec<u
         xi += 1u64
     }
 
+    // 7. Deferred pending drops (v2 only)
+    if ver >= ED_SAVE_VERSION {
+        let pcnt: u64 = if pending_drops.len() > ED_SAVE_MAX_NODES.to_u64() { ED_SAVE_MAX_NODES.to_u64() } else { pending_drops.len() }
+        b.push_u32_le(pcnt.to_u32())
+        let pi: u64 = 0u64
+        while pi < pcnt {
+            let pd: EdPendingDrop = pending_drops[pi]
+            w_coord(mut b, pd.pos)
+            b.push_u64_le(pd.stack.key.item_hash)
+            b.push_u32_le(pd.stack.key.meta_id)
+            b.push_u16_le(pd.stack.max_stack)
+            b.push_u64_le(i64_to_u64_bits(pd.stack.count))
+            pi += 1u64
+        }
+    }
+
     let crc: u32 = crc32_ieee(b.view_of())
     b.push_u32_le(crc)
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Decodes and CRC-verifies an `EDW1` save blob, failing closed on any defect.
+/// Decodes and CRC-verifies an `EDW1` (v1 or v2) save blob, failing closed on any defect.
 pub fn decode_world_save(raw: [u8], mode: CachingMode) -> Option<(EdWorld, EdMetaStore, Vec<(u32, Vec<u8>)>)> {
+    let .Some((w, ms, ext, _drops)) = decode_world_save_with_drops(raw, mode) else { return .None }
+    .Some((move w, move ms, move ext))
+}
+
+/// Decodes and CRC-verifies an `EDW1` (v1 or v2) save blob including any deferred `pending_drops`.
+pub fn decode_world_save_with_drops(raw: [u8], mode: CachingMode) -> Option<(EdWorld, EdMetaStore, Vec<(u32, Vec<u8>)>, Vec<EdPendingDrop>)> {
     if raw.len() < 12u64 || raw.len() > ED_SAVE_MAX_BYTES { return .None }
     let body_len: u64 = raw.len() - 4u64
     let want_crc: u32 = wire.get_u32_le(raw, body_len)
@@ -765,7 +832,8 @@ pub fn decode_world_save(raw: [u8], mode: CachingMode) -> Option<(EdWorld, EdMet
     let buf: [u8] = raw[0u64..body_len]
     let r: CdcReader = CdcReader { pos: 0u64, ok: true }
     if r_u32(mut r, buf) != ED_SAVE_MAGIC { return .None }
-    if r_u16(mut r, buf) != ED_SAVE_VERSION { return .None }
+    let ver: u16 = r_u16(mut r, buf)
+    if ver != ED_SAVE_VERSION_V1 && ver != ED_SAVE_VERSION { return .None }
     if r_u16(mut r, buf) != 0u16 { return .None }
 
     let w: EdWorld = EdWorld.new()
@@ -875,9 +943,29 @@ pub fn decode_world_save(raw: [u8], mode: CachingMode) -> Option<(EdWorld, EdMet
         xi += 1u32
     }
 
+    let drops: Vec<EdPendingDrop> = Vec.new<EdPendingDrop>()
+    if ver >= ED_SAVE_VERSION {
+        let pn: u32 = r_u32(mut r, buf)
+        if !r.ok || pn > ED_SAVE_MAX_NODES { return .None }
+        let pi: u32 = 0u32
+        while pi < pn {
+            let pos: BlockCoord = r_coord(mut r, buf)
+            let ih: u64 = r_u64(mut r, buf)
+            let im: u32 = r_u32(mut r, buf)
+            let msz: u16 = r_u16(mut r, buf)
+            let cnt: i64 = r_i64(mut r, buf)
+            if !r.ok || ih == 0u64 || im == ED_META_INVALID || msz > 255u16 || cnt <= 0i64 {
+                return .None
+            }
+            let eff_ms: u16 = if msz == 0u16 { 64u16 } else { msz }
+            drops.push(EdPendingDrop { pos, stack: EdStack.new(ih, im, eff_ms, cnt) })
+            pi += 1u32
+        }
+    }
+
     if !r.ok || r.pos != buf.len() { return .None }
     w.rebuild_graphs(mode)
-    .Some((move w, move meta, move ext))
+    .Some((move w, move meta, move ext, move drops))
 }
 
 /// Decoded client-to-server packet.

@@ -120,3 +120,16 @@ Note: upstream `5.3.0-mc.26.4.1` does **not** register a `downgrade` item or sep
   - **Total on `snap-30d416ce`:** `1,214/1,214` live checks passed.
 - Prior gameplay showcase + `AccessPoint` `toggleHide` + `Clear` + `PackSelectionScreen` (demo video capture on `snap-bb690a97`, 3D/UI rendering unchanged): `482/482` passed (`1280x720`, `guiScale: 2`).
 - Non-blocking upstream Marrow issues filed during dogfooding: `MarrowMC/marrow#752` (`Ui.item_ex` `EXACT_SIZE` inside `on_hud_2d` / `MarrowScreen`) and `MarrowMC/marrow#768` (`mc-driver` per-step `tasklist.exe` latency on Windows).
+
+## 7. `v0.0.2` Conservation Receipts (`snap-40b25370`, Marrow `v0.3.9`)
+
+- **SDK schema hash:** `0x4300B5E946B6B30F` (`marrow.blood`: `version: "0.0.2"`, `sdk: "^0.3.8"`, `include_c_tags: true`).
+- `marrow check . --strict-wiring --json`: `ok: true`, `0` warnings, `0` violations.
+- `marrow test .`: `14/14` passed (added `ed_simhost_conservation_faults_and_pending_drops`).
+- `marrow fuse --compile --release`: `ok: true`, `0` warnings (`mcnt=25`, `mrcp2=15`, `mmdl=24`, `mloc2=589`, `mtag=510`, `c_tags=320`, `1,280,192` B, `blake3=311017a35611a7e7827a394f43d1772a98ae02cc97327503de18a79433125a86`).
+- `marrow fuzz` (`7/7` blocks fuzzed, `200x100 = 20,000` steps per run):
+  - CI seed `0x6D6172726F77`, `fault_rate=0.05`, `auto`: `pass` (`0` violations, `0` traps; down from `6` `self_drop_mismatch` in `v0.0.1`).
+  - CI seed `0x6D6172726F77`, `fault_rate=0.05`, `strict`: `pass` (`0` violations, `0` traps).
+  - Stress seed `0xC0FFEE1234567890`, `fault_rate=0.25`, `auto` and `strict`: both `pass` (`0` violations, `0` traps).
+  - CI Linux `repro-1.json`..`repro-4.json` replays (run `51804908298`): `4/4` `pass`.
+- Live headless Minecraft `26.4.1` E2E (`tests/e2e/05_conservation_sanity_720p.json`, `--headless --strict-input --strict-logs --require-runtime`): `196/196` passed (`relaunch=true`).
