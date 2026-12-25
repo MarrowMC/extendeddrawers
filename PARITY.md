@@ -133,3 +133,12 @@ Note: upstream `5.3.0-mc.26.4.1` does **not** register a `downgrade` item or sep
   - Stress seed `0xC0FFEE1234567890`, `fault_rate=0.25`, `auto` and `strict`: both `pass` (`0` violations, `0` traps).
   - CI Linux `repro-1.json`..`repro-4.json` replays (run `51804908298`): `4/4` `pass`.
 - Live headless Minecraft `26.4.1` E2E (`tests/e2e/05_conservation_sanity_720p.json`, `--headless --strict-input --strict-logs --require-runtime`): `196/196` passed (`relaunch=true`).
+
+## 8. `v0.0.3` Shutdown Hygiene Receipts (`snap-40b25370`, Marrow `v0.3.9`)
+
+- **SDK schema hash:** `0x4300B5E946B6B30F` (`marrow.blood`: `version: "0.0.3"`, `sdk: "^0.3.8"`, `include_c_tags: true`).
+- `marrow check . --strict-wiring --json`: `ok: true`, `0` warnings, `0` violations.
+- `marrow test .`: `14/14` passed (`on_shutdown` no longer requires `marrow.WorldWrite`).
+- `marrow fuse --compile --release`: `ok: true`, `0` warnings (`1,279,168` B, `c_tags=320`, `blake3=21badfa5c33d7ec99283e6f5034ba5dfb89b627b33752504cabcc31bd249ac57`).
+- `marrow fuzz` (`7/7` blocks, `200x100 = 20,000` steps each): CI seed `0x6D6172726F77` (`0.05`, `auto`) `pass` (`0` violations, `0` traps); stress seed `0xC0FFEE1234567890` (`0.25`, `auto`) `pass` (`0` violations, `0` traps).
+- Live headless Minecraft `26.4.1` E2E (`tests/e2e/05_conservation_sanity_720p.json`, `--headless --strict-input --strict-logs --require-runtime`): `196/196` passed (`relaunch=true`), `0` `SVC_ERR_DENIED` / `svc call failed` lines across both clean shutdowns (`2026-12-26-1.log.gz` and `latest.log`).

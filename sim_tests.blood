@@ -668,15 +668,25 @@ test "ed_simhost_creative_mining_and_recursion_overrides" {
     }
     assert !std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
 
-    // 4. Shutdown resets container_nest_override to 0 (default).
-    provide { marrow.SimHost(sim) } { on_shutdown() }
-    let nest_rst: u8 = std.sync.Shared.with_mutex<marrow.SimState, u8>(sim) { s =>
+    // 4. Shutdown performs no WorldWrite calls (avoids SVC_ERR_DENIED on HOOK_SHUTDOWN),
+    //    clears tracked local ports, and marks runtime_overrides_dirty for the next server load.
+    provide { marrow.SimHost(sim) } {
+        on_shutdown()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        assert sl[0u64].ports.is_empty()
+        assert sl[0u64].runtime_overrides_dirty
+        assert sl[0u64].ui.kind == .None
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+    let nest_after: u8 = std.sync.Shared.with_mutex<marrow.SimState, u8>(sim) { s =>
         match s.world_ops.item_runtime_props.lookup(s1) {
             .Some(p) => p.container_nest_override,
-            .None => 0u8,
+            .None => 255u8,
         }
     }
-    assert nest_rst == 0u8
+    // Host resets runtime props on unload/shutdown; on_shutdown itself leaves the prior DENY (2) untouched.
+    assert nest_after == 2u8
 }
 
 test "ed_simhost_conservation_faults_and_pending_drops" {

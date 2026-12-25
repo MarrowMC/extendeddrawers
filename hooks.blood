@@ -229,31 +229,6 @@ priv fn hk_sync_runtime_overrides(mut st: EdLiveState) needs { marrow.WorldWrite
     }
 }
 
-priv fn hk_clear_runtime_overrides(ids: IdCatalog) needs { marrow.WorldWrite } {
-    let i: u32 = 0u32
-    while i < ED_BLOCK_COUNT {
-        let bk: BlockKind = block_kind_at(i)
-        if block_is_drawer_item(bk) {
-            let bh: u64 = ids.block_hash(bk)
-            let ov: marrow.BlockMiningOverride = marrow.BlockMiningOverride {
-                kind: marrow.MINING_KIND_BLOCK,
-                flags: marrow.MINING_FLAG_CLEAR,
-                min_tool_tier: 0u8,
-                min_perm_level: 0u8,
-                value: 0.0f32,
-                block_hash: bh,
-                dim: 0i32,
-                x: 0i32,
-                y: 0i32,
-                z: 0i32,
-            }
-            let _ = marrow.WorldWrite.set_block_mining(ov)
-            let _ = marrow.WorldWrite.item_set_runtime_props(bh, marrow.ITEM_RT_RESET_CONTAINER_NEST, 0i32, true)
-        }
-        i += 1u32
-    }
-}
-
 priv fn hk_can_store(mut st: EdLiveState, key: ItemKey) -> bool needs { marrow.WorldRead, marrow.Data } {
     if key.is_blank() { return false }
     if key.meta_id != 0u32 { st.meta.hydrate_from_host(key.meta_id) }
@@ -977,8 +952,12 @@ pub fn on_init() needs { marrow.Core, marrow.Save, marrow.Data } {
     sl[0u64].initialized = true
 }
 
-/// Releases GPU resources, unregisters `PortBus` endpoints, and clears session-only UI state.
-pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldWrite, marrow.Save } {
+/// Flushes pending config saves, releases GPU resources, and clears session-only state.
+///
+/// Intentionally omits `WorldWrite` calls: `HOOK_SHUTDOWN` runs in the exclusive non-server
+/// domain where server-only ops such as `set_block_mining` and `item_set_runtime_props` return
+/// `SVC_ERR_DENIED`, and the host clears runtime overrides and `PortBus` state on unload/shutdown.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.Save } {
     let .Some(lease) = hk_claim() else { return }
     defer marrow.state_release<std.Box<EdLiveState>>(move lease)
     let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
@@ -987,8 +966,8 @@ pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.WorldWrite, marrow.
         nc.save_to_store()
     }
     sl[0u64].ui.reset()
-    hk_clear_runtime_overrides(sl[0u64].ids)
-    portbus_unregister_all(mut sl[0u64].ports)
+    sl[0u64].ports.clear()
+    sl[0u64].runtime_overrides_dirty = true
     sl[0u64].render.destroy()
 }
 

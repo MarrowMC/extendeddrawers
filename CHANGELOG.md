@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-26 v0.0.3
+
+### Highlights
+
+- Removed `WorldWrite` calls from `on_shutdown` so closing a world or quitting Minecraft no longer logs `SVC_ERR_DENIED` warnings (verified on Marrow `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`).
+
+### Lifecycle & Reliability
+
+#### Bug fixes
+
+- Stopped calling `WorldWrite.set_block_mining`, `WorldWrite.item_set_runtime_props`, and `WorldWrite.port_unregister` inside `on_shutdown` (`HOOK_SHUTDOWN` runs outside the server-hook domain, where `set_block_mining` and `item_set_runtime_props` are rejected with `SVC_ERR_DENIED`). The host clears runtime overrides and `PortBus` state automatically on unload and shutdown; `on_shutdown` now drops `marrow.WorldWrite` from its `needs` clause, clears local tracked ports and session UI state, marks runtime overrides dirty for the next load, flushes pending config saves, and releases GPU resources.
+
 ## 2026-12-26 v0.0.2
 
 ### Highlights
