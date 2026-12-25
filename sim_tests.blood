@@ -107,11 +107,14 @@ test "ed_simhost_interactions_toggles_upgrades_and_persistence" {
     }
     assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
 
-    // Creative LMB on front extracts 1 diamond & cancels; Survival LMB extracts 1 & does NOT cancel.
+    // Creative LMB on front (default MINE) extracts 1 diamond & leaves event uncancelled
+    // while MINING_FLAG_CREATIVE_MINE_FRONT suppresses instabuild; Survival LMB also extracts 1.
     marrow.sim_set_event_cancelled(sim, false)
     marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 4u32, s1, 0u64, 0u32))
     provide { marrow.SimHost(sim) } { on_block_attack() }
-    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+    assert !std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+    let .Some(mine_ov) = marrow.sim_get_block_mining(sim, s1) else { assert false; return }
+    assert (mine_ov.flags & marrow.MINING_FLAG_CREATIVE_MINE_FRONT) != 0u8
 
     marrow.sim_set_event_cancelled(sim, false)
     marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, 0u64, 0u32))
@@ -487,4 +490,191 @@ test "ed_simhost_shadow_access_point_and_drawercache_cmd" {
     provide { marrow.SimHost(sim) } { on_command_exec() }
     marrow.sim_set_event_context(sim, st_ev(39u16, 1u32, 0i32, 64i32, 0i32, 0u8, 1u32, 0u64, 0u64, 0u32))
     provide { marrow.SimHost(sim) } { on_command_exec() }
+}
+
+test "ed_simhost_creative_mining_and_recursion_overrides" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let ids: IdCatalog = IdCatalog.new()
+    let _ = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 2.5f64 })
+    let s1: u64 = ids.block_hash(.SingleDrawer)
+    let sh: u64 = ids.block_hash(.ShadowDrawer)
+    let conn: u64 = ids.block_hash(.Connector)
+    let dia: u64 = content.id_hash_full("minecraft:diamond")
+    let backpack: u64 = content.id_hash_full("inmis:frayed_backpack")
+
+    // Seed ITEM_FLAG_NO_CONTAINER_NEST on a third-party backpack and on our own DrawerItem.
+    let bp_det: marrow.SimItemDetails = marrow.sim_item_details_new(
+        1u32, 0u32, 0u32, 0u64, marrow.ITEM_FLAG_NO_CONTAINER_NEST,
+        "Frayed Backpack", "", [], [], "", "", [],
+    )
+    marrow.sim_set_item_details_for(sim, backpack, 0u32, move bp_det)
+    let dr_det: marrow.SimItemDetails = marrow.sim_item_details_new(
+        64u32, 0u32, 0u32, 0u64, marrow.ITEM_FLAG_NO_CONTAINER_NEST,
+        "Drawer", "", [], [], "", "", [],
+    )
+    marrow.sim_set_item_details_for(sim, s1, 0u32, move dr_det)
+
+    provide { marrow.SimHost(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+    }
+
+    // 1. Defaults: front=Mine, side=Break, allowRecursion=false -> DENY (2).
+    let want_def: u8 = marrow.MINING_FLAG_KEEP_HARDNESS | marrow.MINING_FLAG_CREATIVE_MINE_FRONT
+    let .Some(ov_s1) = marrow.sim_get_block_mining(sim, s1) else { assert false; return }
+    assert ov_s1.flags == want_def
+    let .Some(ov_sh) = marrow.sim_get_block_mining(sim, sh) else { assert false; return }
+    assert ov_sh.flags == want_def
+    assert marrow.sim_get_block_mining(sim, conn).is_none()
+    let nest_def: u8 = std.sync.Shared.with_mutex<marrow.SimState, u8>(sim) { s =>
+        match s.world_ops.item_runtime_props.lookup(s1) {
+            .Some(p) => p.container_nest_override,
+            .None => 255u8,
+        }
+    }
+    assert nest_def == 2u8
+
+    // Place 2 single drawers: (0,64,0) and (1,64,0) facing SOUTH.
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_context(sim, st_ev(20u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, s1, 0u32))
+    provide { marrow.SimHost(sim) } { on_block_place() }
+    marrow.sim_set_event_hit(sim, .Some(marrow.event_hit_new(0.5f32, 0.5f32, 1.0f32, false)))
+
+    // Third-party non-nestable backpack is rejected by manual RMB and by .PortIo when allowRecursion=false.
+    provide { marrow.SimHost(sim) } {
+        let _ = marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle { key: resource.key_from_bits(backpack), amount: 1i64, aux_val: 0u64 })
+    }
+    marrow.sim_set_event_context(sim, st_ev(22u16, 1u32, 0i32, 64i32, 0i32, content.FACE_SOUTH, 0u32, s1, backpack, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_interact()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).amount == 1i64
+    }
+    marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_INSERT,
+        domain: marrow.PORT_DOMAIN_ITEM,
+        face: mesh.FACE_NONE,
+        simulate: false,
+        query_face: mesh.FACE_NONE,
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+        slot_start: marrow.PORT_IO_SLOT_ANY,
+        meta_id: 0u32,
+        resource_hash: backpack,
+        amount: 1i64,
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_port_io()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) ?? 0u64
+        assert sl[0u64].world.drawers[di].slots[0u64].is_blank()
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+
+    // Empty Extended Drawer IS allowed inside (1,64,0) even though ITEM_FLAG_NO_CONTAINER_NEST is set.
+    marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_INSERT,
+        domain: marrow.PORT_DOMAIN_ITEM,
+        face: mesh.FACE_NONE,
+        simulate: false,
+        query_face: mesh.FACE_NONE,
+        dim: 0i32, x: 1i32, y: 64i32, z: 0i32,
+        slot_start: marrow.PORT_IO_SLOT_ANY,
+        meta_id: 0u32,
+        resource_hash: s1,
+        amount: 2i64,
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_port_io()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 1i32, 64i32, 0i32)) ?? 0u64
+        assert sl[0u64].world.drawers[di].slots[0u64].amount == 2i64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+
+    // 2. Switch to front=NoBreak, side=Mine, allowRecursion=true and run /extended_drawers reload.
+    marrow.sim_set_command_text(sim, "extended_drawers reload")
+    marrow.sim_set_event_context(sim, st_ev(39u16, 1u32, 0i32, 64i32, 0i32, 0u8, 3u32, 0u64, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("extendeddrawers.misc.frontBreakingBehaviour", "no_break")
+        marrow.Save.cfg_set("extendeddrawers.misc.sideBreakingBehaviour", "mine")
+        marrow.Save.cfg_set("extendeddrawers.misc.allowRecursion", "true")
+        on_command_exec()
+    }
+    let want_nb: u8 = marrow.MINING_FLAG_KEEP_HARDNESS | marrow.MINING_FLAG_CREATIVE_NO_BREAK_FRONT | marrow.MINING_FLAG_CREATIVE_MINE_SIDE
+    let .Some(ov_nb) = marrow.sim_get_block_mining(sim, s1) else { assert false; return }
+    assert ov_nb.flags == want_nb
+    let nest_allow: u8 = std.sync.Shared.with_mutex<marrow.SimState, u8>(sim) { s =>
+        match s.world_ops.item_runtime_props.lookup(s1) {
+            .Some(p) => p.container_nest_override,
+            .None => 255u8,
+        }
+    }
+    assert nest_allow == 1u8
+
+    // Backpack is now accepted via .PortIo when allowRecursion=true.
+    marrow.sim_set_port_io_request(sim, .Some(marrow.PortIoRequest {
+        op: marrow.PORT_IO_OP_INSERT,
+        domain: marrow.PORT_DOMAIN_ITEM,
+        face: mesh.FACE_NONE,
+        simulate: false,
+        query_face: mesh.FACE_NONE,
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+        slot_start: marrow.PORT_IO_SLOT_ANY,
+        meta_id: 0u32,
+        resource_hash: backpack,
+        amount: 1i64,
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_port_io()
+        let .Some(lease) = marrow.state_claim<std.Box<EdLiveState>>() { EdLiveState.new_boxed() } else { assert false; return }
+        let sl: [EdLiveState] = std.Box.view_of_mut<EdLiveState>(mut lease.value)
+        let di: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 0i32, 64i32, 0i32)) ?? 0u64
+        assert sl[0u64].world.drawers[di].slots[0u64].amount == 1i64
+        // Seed 5 diamonds in (1,64,0) to test NoBreak vs Break Creative LMB.
+        let di1: u64 = sl[0u64].world.find_drawer(BlockCoord.new(0i32, 1i32, 64i32, 0i32)) ?? 0u64
+        sl[0u64].world.drawers[di1].slots[0u64].item = ItemKey.new(dia, 0u32)
+        sl[0u64].world.drawers[di1].slots[0u64].amount = 5i64
+        marrow.state_release<std.Box<EdLiveState>>(move lease)
+    }
+
+    // NoBreak front: extracts 1 diamond AND cancels event.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 4u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).key.bits == dia
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 1i64
+    }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // 3. Switch to front=Break, side=Break, allowRecursion=false -> override cleared, no extract, no cancel.
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("extendeddrawers.misc.frontBreakingBehaviour", "break")
+        marrow.Save.cfg_set("extendeddrawers.misc.sideBreakingBehaviour", "break")
+        marrow.Save.cfg_set("extendeddrawers.misc.allowRecursion", "false")
+        on_config_reload()
+        on_server_tick()
+    }
+    assert marrow.sim_get_block_mining(sim, s1).is_none()
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_event_context(sim, st_ev(49u16, 1u32, 1i32, 64i32, 0i32, content.FACE_SOUTH, 4u32, s1, 0u64, 0u32))
+    provide { marrow.SimHost(sim) } {
+        on_block_attack()
+        assert marrow.WorldRead.player_slot_get(1u32, 1u16).amount == 1i64
+    }
+    assert !std.sync.Shared.with_mutex<marrow.SimState, bool>(sim) { s => s.event_cancelled }
+
+    // 4. Shutdown resets container_nest_override to 0 (default).
+    provide { marrow.SimHost(sim) } { on_shutdown() }
+    let nest_rst: u8 = std.sync.Shared.with_mutex<marrow.SimState, u8>(sim) { s =>
+        match s.world_ops.item_runtime_props.lookup(s1) {
+            .Some(p) => p.container_nest_override,
+            .None => 0u8,
+        }
+    }
+    assert nest_rst == 0u8
 }

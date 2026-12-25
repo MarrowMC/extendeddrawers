@@ -24,7 +24,7 @@ Mod {
         Link { key: "upstream", url: "https://github.com/MattiDragon/ExtendedDrawers" },
     ]
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     namespaces: ["extended_drawers"]
     has_config_screen: true

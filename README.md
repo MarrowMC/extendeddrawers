@@ -6,14 +6,6 @@ An **unofficial Marrow port** of [Extended Drawers](https://github.com/MattiDrag
 
 > Not made by, endorsed by, or affiliated with MattiDragon, the upstream contributors, or Mojang Studios.
 
-## Status
-
-All blocks, items, recipes, compacting ladders, network graphs, GUIs, tooltips, commands, rendering, built-in resource packs, and `PortBus` / `tomsstorage` interop are implemented and verified live on Minecraft `26.4.1` (`12/12` `marrow test`, `1,416/1,416` live E2E checks).
-
-The `v0.0.1` release tag is held pending two small additive Marrow core flags tracked in `PARITY.md`:
-- `GAP-ED-01`: survival-speed hold-to-mine in Creative mode for `CreativeBreakingBehaviour.MINE` (tap-to-extract, `BREAK`, and `NO_BREAK` already work).
-- `GAP-ED-02`: runtime `allowRecursion = true` override for placing drawers inside vanilla shulker boxes/bundles, plus `ITEM_FLAG_NO_CONTAINER_NEST` for third-party container items.
-
 ## Features
 
 - **7 blocks** (`extended_drawers` namespace): `single_drawer`, `double_drawer`, `quad_drawer`, `compacting_drawer`, `shadow_drawer`, `access_point`, and `connector`. All 5 drawers support 12-way placement (`face=floor|wall|ceiling`, `facing=north|south|east|west`).
@@ -22,6 +14,8 @@ The `v0.0.1` release tag is held pending two small additive Marrow core flags tr
 - **Drawer networks**: 6-neighbor connected components via `access_point` and `connector` (cycles, multiple access points, split/merge, chunk unload/reload, `none`/`simple`/`smart` caching modes).
 - **Shadow drawers**: virtual filtered view into the connected network with zero double-counting or duping.
 - **Capacity limiter**: right-click in air to open the native `128x64` limiter editor; copy a set limiter onto an unset limiter in a crafting table while keeping the original.
+- **Creative breaking modes**: per-face `Break`, `Mine` (default on front: tap extracts once, hold mines at survival speed with cracks), and `No break` for front and side faces.
+- **Container recursion guard**: blocks drawers inside vanilla shulker boxes/bundles and blocks shulker boxes, filled drawers, and third-party non-nestable items inside drawers by default; toggleable live via `allowRecursion`.
 - **Automation & interop**: dynamic multi-slot `PortBus` (`.PortIo`) for vanilla hoppers, droppers, and storage mods such as Tom's Simple Storage, plus analog comparator output.
 - **Keep contents on break**: stores contents, modifiers, upgrades, limiters, and embedded `MCP1` item metadata (enchantments, custom names) with normal and `Shift` tooltips.
 - **Config screen**: all 31 options across `Storage`, `Misc`, and `Client` tabs, including live 3-drawer layout and icon previews (`OPEN_CONFIG` and `/extended_drawers config`).

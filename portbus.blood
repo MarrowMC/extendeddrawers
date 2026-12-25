@@ -360,13 +360,18 @@ pub fn handle_port_io_request(
         }
         if req.meta_id != 0u32 { meta.hydrate_from_host(req.meta_id) }
         let key: ItemKey = ItemKey.new(req.resource_hash, req.meta_id)
+        let det_opt: Option<marrow.ItemDetails> = marrow.WorldRead.item_details_for(req.resource_hash, req.meta_id)
+        let det_no_nest: bool = match det_opt {
+            .Some(det) => (det.flags & marrow.ITEM_FLAG_NO_CONTAINER_NEST) != 0u32,
+            .None => false,
+        }
         let has_dc: bool = meta.has_drawer_contents(req.meta_id)
-        let ok_store: bool = can_store_in_drawer(key, is_shulker, has_dc, ids, cfg)
+        let ok_store: bool = can_store_in_drawer(key, is_shulker || det_no_nest, has_dc, ids, cfg)
         if !ok_store {
             let _ = marrow.port_io_reply_amount(0i64)
             return false
         }
-        let ms: u16 = match marrow.WorldRead.item_details_for(req.resource_hash, req.meta_id) {
+        let ms: u16 = match det_opt {
             .Some(det) => if det.max_stack > 0u32 && det.max_stack <= 255u32 { det.max_stack.to_u16() } else { ic.max_stack_of(req.resource_hash) },
             .None => ic.max_stack_of(req.resource_hash),
         }

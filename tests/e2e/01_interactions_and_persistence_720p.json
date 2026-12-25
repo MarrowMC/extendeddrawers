@@ -1355,13 +1355,6 @@
     },
     {
       "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 3
-      }
-    },
-    {
-      "method": "POST",
       "path": "/act",
       "body": {
         "type": "click",
@@ -1376,7 +1369,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 6
+        "ticks": 8
       }
     },
     {
@@ -3333,13 +3326,6 @@
     },
     {
       "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 3
-      }
-    },
-    {
-      "method": "POST",
       "path": "/act",
       "body": {
         "type": "click",
@@ -3354,7 +3340,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 6
+        "ticks": 8
       }
     },
     {

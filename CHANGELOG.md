@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## 2026-12-25 v0.0.1
 
 ### Highlights
 
-- Initial unofficial Marrow port of Extended Drawers `5.3.0-mc.26.4.1` (`316753d5`) for standalone vanilla Minecraft `26.4.1`, written in Blood.
-- `v0.0.1` release tag is held pending `GAP-ED-01` (Creative survival-speed mining for `MINE` mode) and `GAP-ED-02` (runtime `allowRecursion` for vanilla shulker boxes/bundles and `ITEM_FLAG_NO_CONTAINER_NEST`).
+- Initial unofficial Marrow port of Extended Drawers `5.3.0-mc.26.4.1` (`316753d5`) for standalone vanilla Minecraft `26.4.1`, written from scratch in Blood (requires Marrow `v0.3.9+` / post-`v0.3.8` `main` `30d416ce+`).
+- Full functional parity across all 7 blocks, 16 items, 15 recipes, compacting ladders, drawer networks, shadow drawers, Creative breaking modes, runtime `allowRecursion`, both native GUIs, both built-in optional resource packs, and 6 localizations.
 
 ### Storage & Networks
 
@@ -16,6 +16,8 @@
 - Added cycle-safe connected-component drawer networks with `none`, `simple`, and `smart` caching modes, `access_point` majority-vote toggles, and `shadow_drawer` filtered views without double-counting.
 - Added dynamic `PortBus` (`.PortIo`) support for hoppers, droppers, and cross-mod storage (verified with Tom's Simple Storage) plus analog comparator signals.
 - Added `MCP1` contents preservation on break (including embedded external `MCP1` patches for enchanted and renamed items), `drawersDropContentsOnBreak`, and `dropDrawersInCreative`.
+- Added per-face Creative breaking overrides (`Break`, survival-speed hold-to-mine `Mine`, and `No break`) via `WorldWrite.set_block_mining` (`MINING_FLAG_CREATIVE_*` and `MINING_FLAG_KEEP_HARDNESS`).
+- Added runtime `allowRecursion` toggling for vanilla shulker boxes and bundles via `WorldWrite.item_set_runtime_props` (`ITEM_RT_*_CONTAINER_NEST`) and third-party non-nestable item blocking via `ITEM_FLAG_NO_CONTAINER_NEST` (while keeping empty Extended Drawers storable inside drawers).
 - Added all 14 shaped recipes (including `t4_upgrade` using `#c:shulker_boxes`) and the `copy_limiter` custom crafting recipe preserving the original set limiter as remainder.
 
 #### Bug fixes
@@ -32,3 +34,7 @@
 - Added native `EditLimiterScreen` and 31-option `ConfigScreen` (with live 3-drawer layout and icon previews), plus `OPEN_CONFIG` integration and normal/`Shift` item tooltips.
 - Added Brigadier-registered `/extended_drawers {reload,config}` and `/drawercache <pos> {print,check,update [force]}` commands.
 - Bundled optional built-in resource packs `ED: Alternative Textures` and `ED: Programmer Art` and all 6 upstream localizations.
+
+### Credits
+
+- Thanks to MattiDragon (original author), Sea_Kerman, LordDeatHunter (alternative textures), and the upstream Extended Drawers translators. This is an unofficial Marrow port and is not affiliated with or endorsed by the upstream authors.

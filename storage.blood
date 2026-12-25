@@ -1190,19 +1190,20 @@ pub struct ConnectorNode {
 @budget(max_heap_allocs: 0)
 pub fn can_store_in_drawer(
     item: ItemKey,
-    is_shulker: bool,
+    no_container_nest: bool,
     has_drawer_contents: bool,
     ids: IdCatalog,
     cfg: EdConfig,
 ) -> bool {
     if item.is_blank() || item.item_hash == ids.air { return false }
     if cfg.allow_recursion { return true }
+    // Empty Extended Drawers may nest inside drawers even when canFitInsideContainerItems is false.
     if ids.find_block(item.item_hash) is .Some(bk) {
         if block_is_drawer_item(bk) {
             return !has_drawer_contents
         }
     }
-    if is_shulker || ids.is_vanilla_shulker(item.item_hash) {
+    if no_container_nest || ids.is_vanilla_shulker(item.item_hash) {
         return false
     }
     true

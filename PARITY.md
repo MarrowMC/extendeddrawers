@@ -6,8 +6,8 @@
 - **Pinned branch / tag:** `26.4` / `5.3.0-mc.26.4.1` (Minecraft `26.4.1`)
 - **Pinned commit SHA:** `316753d54dc355dbdef772f4a2bf92e65ee842ef`
 - **License:** `Apache-2.0` (`LICENSE` blob `cdf9183f7d002f221e81730d126d81a35b491283`, no upstream `NOTICE`)
-- **Target:** Standalone unmodified vanilla Minecraft `26.4.1` on Marrow `0.3.7` (verified on post-`v0.3.7` `main` snapshot `bb690a97`, `SDK_SCHEMA_HASH = 0xEFD215AE648041DD`)
-- **Parity status:** `BLOCKED_ON_CORE` (2 small additive zero-opcode, zero-hook-bit core gaps: `GAP-ED-01` and `GAP-ED-02`; `0` `todo`, `0` stubs; **untagged**, awaiting core PR before `v0.0.1`).
+- **Target:** Standalone unmodified vanilla Minecraft `26.4.1` on Marrow `^0.3.8` (verified on post-`v0.3.8` `main` snapshot `30d416ce`, `SDK_SCHEMA_HASH = 0x001D17BC454B0E6D`; requires Marrow `v0.3.9+` / `30d416ce+`)
+- **Parity status:** `100%` (`SHIPPED` in `v0.0.1`; `0` `todo`, `0` `blocked`, `0` stubs; `GAP-ED-01` and `GAP-ED-02` resolved via `MarrowMC/marrow#724`).
 
 ## Summary Counts
 
@@ -27,7 +27,7 @@
 | Built-in optional resource packs | 2 (`alt`, `dev`) | 2 (`ED: Alternative Textures`, `ED: Programmer Art`) | 0 |
 | GUIs / screens | 2 (`EditLimiterScreen`, `ConfigScreen`) | 2 (native `marrow.Ui`) | 0 |
 | Commands | 2 roots (`/extended_drawers`, `/drawercache`) | 2 roots (Brigadier-registered) | 0 |
-| Config options | 31 (8 Storage, 8 Misc, 15 Client) | 28 full + 3 partial (`GAP-ED-01`, `GAP-ED-02`) | 2 gaps |
+| Config options | 31 (8 Storage, 8 Misc, 15 Client) | 31 (all 31 live and persistent) | 0 |
 | Localizations (`lang/*.json`) | 6 (589 keys) | 6 (589 keys, 0 em dashes) | 0 |
 | Custom sounds / entities / fluids / effects / particles / worldgen / keybinds | 0 | 0 | 0 |
 
@@ -49,7 +49,7 @@ Note: upstream `5.3.0-mc.26.4.1` does **not** register a `downgrade` item or sep
 
 | ID | Max stack | Behavior | Status |
 |---|---:|---|---|
-| 5 `DrawerItem`s (`single`, `double`, `quad`, `shadow`, `compacting`) | 64 | 12-way look-based placement, `MCP1` contents restore, `ITEM_NO_CONTAINER_NEST` (default `allowRecursion=false`) | `done` (see `GAP-ED-02` for runtime `allowRecursion=true` into vanilla shulker boxes/bundles) |
+| 5 `DrawerItem`s (`single`, `double`, `quad`, `shadow`, `compacting`) | 64 | 12-way look-based placement, `MCP1` contents restore, runtime `ITEM_RT_{ALLOW,DENY,RESET}_CONTAINER_NEST` synced from `allowRecursion` | `done` |
 | 2 `BlockItem`s (`connector`, `access_point`) | 64 | Standard placement, joins network graph | `done` |
 | `extended_drawers:t1_upgrade` .. `t4_upgrade` | 64 | Sneak-RMB front slot to install/swap (default `2x`, `4x`, `8x`, `16x`); consumes 1 in Survival, 0 in Creative | `done` |
 | `extended_drawers:creative_upgrade` | 64 | Sneak-RMB front slot to set capacity to `Long.MAX_VALUE` (saturating on compacting drawers) | `done` |
@@ -76,10 +76,10 @@ Note: upstream `5.3.0-mc.26.4.1` does **not** register a `downgrade` item or sep
 | Empty-hand sneak-RMB removal (limiter first, then upgrade) & overflow guard | `ModifierDrawerStorage` | `done` | Preserves `limiter_limit` and `meta_id`; sends `extended_drawer.drawer.{upgrade,limiter}_fail` actionbar |
 | Survival LMB (1) / Shift+LMB (stack) + hold-to-mine | `StorageDrawerBlock.attack`, `ShadowDrawerBlock.attack` | `done` | `HOOK_BLOCK_ATTACK` + `Core.event_hit` sub-quadrant UV across all 12 orientations |
 | Creative `BREAK` and `NO_BREAK` + tap-LMB extraction on `MINE` | `ServerPlayerGameModeMixin`, `MultiPlayerGameModeMixin` | `done` | Zero client flicker-break via `BLK_ATTACK_INTERACT` |
-| Creative hold-LMB survival-speed mining (`CreativeBreakingBehaviour.MINE`) | `ServerPlayerGameModeMixin`, `MultiPlayerGameModeMixin` | `blocked:GAP-ED-01` | `MultiPlayerGameMode` and `ServerPlayerGameMode` keep `Abilities.instabuild == true`; holding LMB re-sends `START_DESTROY_BLOCK` every 5 ticks instead of mining |
+| Creative hold-LMB survival-speed mining (`CreativeBreakingBehaviour.MINE`) | `ServerPlayerGameModeMixin`, `MultiPlayerGameModeMixin` | `done` | `WorldWrite.set_block_mining` with `MINING_FLAG_KEEP_HARDNESS` + `MINING_FLAG_CREATIVE_{MINE,NO_BREAK}_{FRONT,SIDE}` (`MarrowMC/marrow#724`); tap extracts once, hold mines at survival speed with cracks and no 5-tick repeat (`29_creative_mine_cracks.png`), `NO_BREAK` refuses break, `BREAK` clears override |
 | Break/drop keep-contents (`MCP1`), `drawersDropContentsOnBreak`, `dropDrawersInCreative` | `DrawerBlockEntity`, `CompactingDrawerBlockEntity`, `StorageDrawerBlock` | `done` | Embeds external `MCP1` patches (enchantments/custom names survive break -> replace -> restart); zero dupe on drop-contents mode |
 | Recursion guard (`allowRecursion=false` default + `true` for drawers-in-drawers) | `ItemUtils.canStoreInDrawer`, `DrawerItem`, `ShulkerBoxBlockEntityMixin` | `done` | Blocks all 17 vanilla shulker boxes, `#minecraft:shulker_boxes`, `#c:shulker_boxes`, and filled drawers |
-| Runtime `allowRecursion=true` into vanilla shulker boxes/bundles + 3rd-party `canFitInsideContainerItems()` query | `DrawerItem`, `ShulkerBoxBlockEntityMixin`, `ItemUtils` | `blocked:GAP-ED-02` | `ITEM_NO_CONTAINER_NEST` is static at registry freeze; `ItemDetails.flags` lacks `ITEM_FLAG_NO_CONTAINER_NEST` |
+| Runtime `allowRecursion=true` into vanilla shulker boxes/bundles + 3rd-party `canFitInsideContainerItems()` query | `DrawerItem`, `ShulkerBoxBlockEntityMixin`, `ItemUtils` | `done` | `WorldWrite.item_set_runtime_props` (`ITEM_RT_{ALLOW,DENY,RESET}_CONTAINER_NEST`) for all 5 `DrawerItem`s plus `ITEM_FLAG_NO_CONTAINER_NEST` via `WorldRead.item_details_for` in manual insert and `.PortIo` (`30_allow_recursion_shulker.png`, `30b_allow_recursion_bundle.png`); empty own `DrawerItem`s remain storable in drawers |
 | `PortBus`, hoppers, droppers, comparators, `tomsstorage` co-load | `ItemStorage.SIDED`, `StorageUtil.getRedstoneSignal` | `done` | `.PortIo` (`PORT_FLAG_DYNAMIC`) + `comparator_set`; verified live with hoppers and `tomsstorage` (no double-counting) |
 
 ## 4. GUIs, Tooltips, Rendering, Commands & Config
@@ -105,15 +105,18 @@ Note: upstream `5.3.0-mc.26.4.1` does **not** register a `downgrade` item or sep
 | `ModMenuIntegration` | `done` | Replaced natively by Marrow `has_config_screen: true` + `SCREEN_EVENT_OPEN_CONFIG` |
 | `REI` / `EMI` / `WTHIT` / `Jade` | `n/a` | None present in upstream `5.3.0-mc.26.4.1`; Marrow `PortBus` and JEI HUD exclusion rects (`Ui.r#region(..., true)`) are supported |
 
-## 6. Verification Receipts (`snap-bb690a97`)
+## 6. Verification Receipts (`snap-30d416ce`)
 
 - `marrow check . --strict-wiring --json`: `ok: true`, `0` cycles, `0` upward deps, `0` warnings, `0` violations.
-- `marrow test .`: `12/12` passed (incl. 12-way quaternion/UV checks, 64-bit overflow, `@budget(max_heap_allocs: 0)`, 2,000-step randomized conservation fuzz, corrupt-blob/spoofed-C2S/rate-limit/dead-player tests, and full `SimHost` hook tests).
-- `marrow fuse --compile --release --include-c-tags`: `ok: true`, `0` warnings (`mcnt=25`, `mrcp2=15`, `mmdl=24`, `mloc2=589`, `mtag=504`, `c_tags=314`, `marrow_packs/extendeddrawers/{alt,dev}`).
-- Live headless Minecraft `26.4.1` E2E (`--headless --strict-input --strict-logs --require-runtime`, all exit `0`):
-  - `tests/e2e/01_interactions_and_persistence_720p.json`: `514/514` passed (`1280x720`, `guiScale: 2`, `relaunch=true`).
+- `marrow test .`: `13/13` passed (incl. 12-way quaternion/UV checks, 64-bit overflow, `@budget(max_heap_allocs: 0)`, 2,000-step randomized conservation fuzz, corrupt-blob/spoofed-C2S/rate-limit/dead-player tests, full `SimHost` hook tests, and Creative mining / runtime `allowRecursion` / `ITEM_FLAG_NO_CONTAINER_NEST` override tests).
+- `marrow fuse --compile --release --include-c-tags`: `ok: true` (`mcnt=25`, `mrcp2=15`, `mmdl=24`, `mloc2=589`, `mtag=510`, `c_tags=320`, `assets=477`, `1,269,952` B, `blake3=2cc3aae73f0ef3cec003fab76bdf7ba6f552c2872d1ac9e0b07587566e821742`, `marrow_packs/extendeddrawers/{alt,dev}`).
+- `marrow check extendeddrawers-0.0.1.marrow --sandbox --json`: `ok: true`, `0` violations.
+- Live headless Minecraft `26.4.1` E2E on `snap-30d416ce` (`--headless --strict-input --strict-logs --require-runtime`, all exit `0`):
+  - `tests/e2e/01_interactions_and_persistence_720p.json`: `512/512` passed (`1280x720`, `guiScale: 2`, `relaunch=true`).
   - `tests/e2e/02_crafting_automation_config_720p.json`: `214/214` passed (`1280x720`, `guiScale: 2`).
   - `tests/e2e/03_ultrawide_3440x1440.json`: `128/128` passed (`3440x1440`, `guiScale: 3`).
+  - `tests/e2e/04_creative_mining_and_recursion_720p.json`: `282/282` passed (`1280x720`, `guiScale: 2`; Creative `MINE` tap + hold-to-mine cracks + drop, `NO_BREAK` with netherite axe, `BREAK` instant break, and live `allowRecursion` `false -> true -> false` across vanilla `ShulkerBox` hopper + GUI, `Bundle`, empty/filled drawers, and shulker-in-drawer).
   - Cross-mod `PortBus` co-load with `tomsstorage`: `78/78` passed (`1280x720`, `guiScale: 2`; `16` diamonds, `24` apples, `81` nuggets, `9` ingots, `1` block, zero double-counting from `shadow_drawer`).
-  - Gameplay showcase + `AccessPoint` `toggleHide` + `Clear` + `PackSelectionScreen`: `482/482` passed (`1280x720`, `guiScale: 2`).
-  - **Total:** `1,416/1,416` live checks passed.
+  - **Total on `snap-30d416ce`:** `1,214/1,214` live checks passed.
+- Prior gameplay showcase + `AccessPoint` `toggleHide` + `Clear` + `PackSelectionScreen` (demo video capture on `snap-bb690a97`, 3D/UI rendering unchanged): `482/482` passed (`1280x720`, `guiScale: 2`).
+- Non-blocking upstream Marrow issues filed during dogfooding: `MarrowMC/marrow#752` (`Ui.item_ex` `EXACT_SIZE` inside `on_hud_2d` / `MarrowScreen`) and `MarrowMC/marrow#768` (`mc-driver` per-step `tasklist.exe` latency on Windows).
